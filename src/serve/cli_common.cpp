@@ -1,0 +1,233 @@
+// Number parsing adapted from cinference:src/serve/serve_options.cpp @ 383e5db. See NOTICE.
+#include "serve/cli_common.h"
+
+#include "core/model_dims.h"
+
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+
+namespace qwr::serve {
+
+LogLevel parse_log_level(std::string_view value) {
+    if (value == "trace") return LogLevel::Trace;
+    if (value == "debug") return LogLevel::Debug;
+    if (value == "info") return LogLevel::Info;
+    if (value == "warning" || value == "warn") return LogLevel::Warning;
+    if (value == "error") return LogLevel::Error;
+    if (value == "critical") return LogLevel::Critical;
+    if (value == "off") return LogLevel::Off;
+    throw std::invalid_argument("invalid log level: " + std::string(value));
+}
+
+int parse_nonnegative_int(const char* text, const char* label) {
+    char* end        = nullptr;
+    errno            = 0;
+    const long value = std::strtol(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || value < 0 ||
+        value > static_cast<long>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    return static_cast<int>(value);
+}
+
+float parse_float_in(const char* text, const char* label, float lo, float hi) {
+    char* end          = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !(value >= lo) || !(value <= hi)) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    return static_cast<float>(value);
+}
+
+std::uint64_t parse_u64(const char* text, const char* label) {
+    if (text == nullptr || *text == '\0' || *text == '-') {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " +
+                                    (text == nullptr ? "" : text));
+    }
+    errno                          = 0;
+    char* end                      = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0') {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    return static_cast<std::uint64_t>(value);
+}
+
+KvCacheStorage parse_kv_storage(std::string_view value) {
+    if (value == "q4_0") return KvCacheStorage::Q4_0;
+    if (value == "k8v8") return KvCacheStorage::K8V8;
+    if (value == "k8v4") return KvCacheStorage::K8V4;
+    if (value == "bf16") return KvCacheStorage::BF16;
+    throw std::invalid_argument("invalid --kv (expected q4_0|k8v8|k8v4|bf16): " +
+                                std::string(value));
+}
+
+SpeculativeBackend parse_spec_backend(std::string_view value) {
+    if (value == "auto") return SpeculativeBackend::Auto;
+    if (value == "mtp") return SpeculativeBackend::Mtp;
+    if (value == "dflash") return SpeculativeBackend::DFlash;
+    if (value == "lookup") return SpeculativeBackend::Lookup;
+    if (value == "none") return SpeculativeBackend::None;
+    throw std::invalid_argument("invalid --spec (expected auto|mtp|dflash|lookup|none): " +
+                                std::string(value));
+}
+
+bool parse_dense_bf16(std::string_view value) {
+    if (value == "fp8") return false;
+    if (value == "bf16") return true;
+    throw std::invalid_argument("invalid --dense (expected fp8|bf16): " + std::string(value));
+}
+
+namespace {
+
+std::uint32_t parse_u32(const char* text, const char* label) {
+    return static_cast<std::uint32_t>(parse_nonnegative_int(text, label));
+}
+
+} // namespace
+
+bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOptions& options) {
+    if (arg == "--model-dir" || arg == "--pack") {
+        options.model_dir = value(arg == "--pack" ? "--pack" : "--model-dir");
+    } else if (arg == "--exl3") {
+        options.exl3_path = value("--exl3");
+    } else if (arg == "--gguf") {
+        options.gguf_path = value("--gguf");
+    } else if (arg == "--ple") {
+        options.ple_path = value("--ple");
+    } else if (arg == "--dflash") {
+        options.dflash_path = value("--dflash");
+    } else if (arg == "--dflash-dir") {
+        options.dflash_dir = value("--dflash-dir");
+    } else if (arg == "--dflash-draft-head") {
+        options.dflash_use_draft_head = true;
+    } else if (arg == "--dflash-full-head") {
+        options.dflash_use_draft_head = false;
+    } else if (arg == "--loop" || arg == "--loop-dir") {
+        options.loop_dir = value(arg == "--loop" ? "--loop" : "--loop-dir");
+    } else if (arg == "--loop-depth") {
+        const int depth = parse_nonnegative_int(value("--loop-depth"), "loop-depth");
+        if (depth < 1 || depth > 8) throw std::invalid_argument("--loop-depth must be in [1,8]");
+        options.loop_depth = depth;
+    } else if (arg == "--loop-cd-omega" || arg == "--loopcd-omega") {
+        options.loop_cd_omega = parse_float_in(
+            value(arg == "--loop-cd-omega" ? "--loop-cd-omega" : "--loopcd-omega"),
+            "loop-cd-omega", 0.0F, 2.0F);
+    } else if (arg == "--loop-cd-ref" || arg == "--loopcd-ref") {
+        const std::string_view ref = value(arg == "--loop-cd-ref" ? "--loop-cd-ref" : "--loopcd-ref");
+        if (ref == "first") options.loop_cd_ref_first = true;
+        else if (ref == "prev") options.loop_cd_ref_first = false;
+        else throw std::invalid_argument("invalid --loop-cd-ref (expected first|prev): " +
+                                         std::string(ref));
+    } else if (arg == "--ctx") {
+        options.max_context = parse_u32(value("--ctx"), "ctx");
+    } else if (arg == "--prefill-chunk") {
+        options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
+    } else if (arg == "--spec") {
+        options.speculative.backend = parse_spec_backend(value("--spec"));
+    } else if (arg == "--kv") {
+        options.kv_cache = parse_kv_storage(value("--kv"));
+    } else if (arg == "--kv-hot") {
+        options.kv_hot_tokens = parse_u32(value("--kv-hot"), "kv-hot");
+    } else if (arg == "--cold-kv") {
+        const std::string_view mode = value("--cold-kv");
+        if (mode == "auto") options.cold_kv = -1;
+        else if (mode == "0" || mode == "off") options.cold_kv = 0;
+        else if (mode == "1" || mode == "on") options.cold_kv = 1;
+        else throw std::invalid_argument("invalid --cold-kv (expected auto|0|1): " +
+                                         std::string(mode));
+    } else if (arg == "--desktop-reserve-mib") {
+        options.desktop_reserve_mib = parse_u32(value("--desktop-reserve-mib"), "desktop-reserve-mib");
+    } else if (arg == "--dense") {
+        options.dense_bf16 = parse_dense_bf16(value("--dense"));
+    } else if (arg == "--no-hip-graph") {
+        options.use_hip_graph = false;
+    } else if (arg == "--read-threads") {
+        options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
+    } else if (arg == "--snapshots") {
+        options.snapshots = parse_u32(value("--snapshots"), "snapshots");
+    } else if (arg == "--device") {
+        options.device = parse_nonnegative_int(value("--device"), "device");
+    } else if (arg == "--chat-template") {
+        options.chat_template_path = value("--chat-template");
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_sampling_flag(std::string_view arg, const RequireValue& value,
+                         SamplingOverrides& overrides) {
+    if (arg == "--temperature") {
+        overrides.temperature = parse_float_in(value("--temperature"), "temperature", 0.0F, 2.0F);
+    } else if (arg == "--top-p") {
+        overrides.top_p = parse_float_in(value("--top-p"), "top-p", 0.0F, 1.0F);
+    } else if (arg == "--top-k") {
+        const int top_k = parse_nonnegative_int(value("--top-k"), "top-k");
+        if (top_k < 0) throw std::invalid_argument("top-k must be >= 0");  // values above the sampler candidate cap are clamped by the kernel
+        overrides.top_k = top_k;
+    } else if (arg == "--min-p") {
+        overrides.min_p = parse_float_in(value("--min-p"), "min-p", 0.0F, 1.0F);
+    } else if (arg == "--presence-penalty") {
+        overrides.presence_penalty =
+            parse_float_in(value("--presence-penalty"), "presence-penalty", -2.0F, 2.0F);
+    } else if (arg == "--frequency-penalty") {
+        overrides.frequency_penalty =
+            parse_float_in(value("--frequency-penalty"), "frequency-penalty", -2.0F, 2.0F);
+    } else if (arg == "--seed") {
+        overrides.seed = parse_u64(value("--seed"), "seed");
+    } else {
+        return false;
+    }
+    return true;
+}
+
+void validate_engine_options(const EngineOptions& options) {
+    if (options.model_dir.empty() && options.gguf_path.empty() && options.exl3_path.empty()) {
+        throw std::invalid_argument("--gguf (or --model-dir / --exl3) is required");
+    }
+    if (options.max_context == 0) throw std::invalid_argument("--ctx must be positive");
+    if (options.prefill_chunk == 0 ||
+        options.prefill_chunk % static_cast<std::uint32_t>(dims::kMaxStepTokens) != 0) {
+        throw std::invalid_argument("--prefill-chunk must be a positive multiple of " +
+                                    std::to_string(dims::kMaxStepTokens));
+    }
+    if (options.kv_hot_tokens == 0) throw std::invalid_argument("--kv-hot must be positive");
+    if (options.desktop_reserve_mib == 0) {
+        throw std::invalid_argument("--desktop-reserve-mib must be positive");
+    }
+    if (options.read_threads < 1 || options.read_threads > 64) {
+        throw std::invalid_argument("--read-threads must be in [1,64]");
+    }
+    if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
+}
+
+std::string engine_flags_usage() {
+    return "  --gguf PATH               shard-1 GGUF file (or split directory stem)\n"
+           "  --exl3 DIR                native EXL3 checkpoint (skips GGUF weights)\n"
+           "  --ple PATH                PLE engram GGUF (1-tensor IQ4_NL shard)\n"
+           "  --dflash PATH             DFlash2 drafter GGUF\n"
+           "  --model-dir PATH          legacy alias for a model directory (--pack)\n"
+           "  --dflash-dir PATH         legacy DFlash2 checkpoint directory\n"
+           "  --ctx N                   max context tokens (default 131072)\n"
+           "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 512)\n"
+           "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
+           "  --kv q4_0|k8v8|k8v4|bf16  KV cache storage (default q4_0)\n"
+           "  --kv-hot N                hot KV tokens before cold spill (default 65536)\n"
+           "  --cold-kv auto|0|1        host-mapped cold KV pages (default auto)\n"
+           "  --desktop-reserve-mib N   VRAM left to the desktop (default 1536)\n"
+           "  --no-hip-graph           eager decode steps\n"
+           "  --read-threads N          GGUF loader threads (default 8)\n"
+           "  --snapshots N             session snapshot slots (default 6)\n"
+           "  --device N                HIP device (default 0)\n"
+           "  --chat-template FILE      override <model-dir>/tokenizer-compat/chat_template.jinja\n";
+}
+
+std::string sampling_flags_usage() {
+    return "  --temperature F [0,2]  --top-p F [0,1]  --top-k N [0,vocab]  --min-p F [0,1]\n"
+           "  --presence-penalty F [-2,2]  --frequency-penalty F [-2,2]  --seed N\n";
+}
+
+} // namespace qwr::serve

@@ -1,0 +1,25 @@
+build/
+build-dev/
+build-install/
+compile_commands.json
+.cache/
+
+# local secrets and environments
+.env
+.env.*
+*.key
+*.pem
+secrets*
+
+# model weights and large artifacts
+*.exl3
+*.gguf
+*.safetensors
+*.bin
+models/
+data/
+logs/
+*.log
+
+__pycache__/
+*.pyc

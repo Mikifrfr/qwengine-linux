@@ -1,0 +1,10 @@
+# src/kernels -- dispatches every area. Each area directory owns qwr_kernels_<area>.
+add_library(qwr_kernels INTERFACE)
+set(QWR_AREAS common linear head moe gdn gr ple qsa mtp dflash exl3)
+if(QWR_ENABLE_LOOP)
+  list(APPEND QWR_AREAS loop)
+endif()
+foreach(area ${QWR_AREAS})
+  add_subdirectory(${area})
+  target_link_libraries(qwr_kernels INTERFACE qwr_kernels_${area})
+endforeach()

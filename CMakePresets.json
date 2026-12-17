@@ -1,0 +1,49 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "dev",
+      "displayName": "Linux dev build (gfx1101, Ninja, tests + bench)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101",
+        "QWR_BUILD_TESTS": "ON",
+        "QWR_BUILD_BENCH": "ON",
+        "CMAKE_PREFIX_PATH": "$env{ROCM_PATH}",
+        "CMAKE_C_COMPILER": "$env{ROCM_PATH}/bin/amdclang",
+        "CMAKE_CXX_COMPILER": "$env{ROCM_PATH}/bin/amdclang++",
+        "CMAKE_HIP_COMPILER": "$env{ROCM_PATH}/bin/amdclang++"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release binaries (gfx1101, Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101",
+        "QWR_BUILD_TESTS": "OFF",
+        "QWR_BUILD_BENCH": "OFF",
+        "CMAKE_PREFIX_PATH": "$env{ROCM_PATH}",
+        "CMAKE_C_COMPILER": "$env{ROCM_PATH}/bin/amdclang",
+        "CMAKE_CXX_COMPILER": "$env{ROCM_PATH}/bin/amdclang++",
+        "CMAKE_HIP_COMPILER": "$env{ROCM_PATH}/bin/amdclang++"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "release", "configurePreset": "release" }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}
