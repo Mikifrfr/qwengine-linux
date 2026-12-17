@@ -342,6 +342,23 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
         //   norm+inject -> down GEMV+SiLU -> up GEMV+GrMix
         mark(0);
         if (T <= 8) {
+            static const bool fused = [] {
+                const char* v = std::getenv("QWR_GR_FUSED");
+                return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+            }();
+            if (fused && k::gr_dense_f16_fused(
+                             X, T, w.hc_norm.data, reinterpret_cast<const Bf16*>(w.inject.data),
+                             w.down_f16, w.up_f16, ws.Xn, ws.Xn_bf16, ws.exl3_lo, ws.exl3_lo_bf16,
+                             ws.exl3_inject, ws.inj, mix_out, dims::kHidden, s)) {
+                mark(1);
+                if (prof) {
+                    (void)hipStreamSynchronize(s);
+                    float t = 0.0f;
+                    (void)hipEventElapsedTime(&t, ev[0], ev[1]);
+                    std::printf("[gr.f16] T=%d fused_f16=%.3f ms\n", T, t);
+                }
+                return;
+            }
             k::gr_norm_inject_dense(X, T, w.hc_norm.data,
                                     reinterpret_cast<const Bf16*>(w.inject.data), ws.Xn,
                                     ws.Xn_bf16, ws.exl3_inject, ws.inj, s);
@@ -749,7 +766,23 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
         const char* v = std::getenv("QWR_SUP8_GDN_QKVZ");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
-    if (c14_gdn_pre_fuse > 0 && T == 4 && io.pass != Pass::Prefill && w.qkv.k == dims::kHidden &&
+    static const bool gdn_qkvz_pair = [] {
+        const char* v = std::getenv("QWR_GDN_QKVZ_PAIR");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const bool qkvz_pair_ok =
+        gdn_qkvz_pair && T >= 2 && T <= 6 && io.pass != Pass::Prefill && w.qkv.mul1 &&
+        w.z.mul1 && !w.qkv.half_k && !w.z.half_k && w.qkv.k_bits == 5 && w.z.k_bits == 5 &&
+        w.qkv.k == dims::kHidden && w.z.k == dims::kHidden &&
+        w.qkv.n == dims::kGdnConvChannels && w.z.n == dims::kGdnValueDim;
+    if (qkvz_pair_ok) {
+        k::exl3_gdn_qkvz_cb2_pair(ws.mix_bf16, T, exl3_view(w.qkv), exl3_view(w.z), w.ab.data,
+                                  ws.ab, ws.qkvz, dims::kGdnQkvzRows, ws.linear_ws,
+                                  ws.linear_ws_bytes, s);
+        mark(1);
+        mark(2);
+        mark(3);
+    } else if (c14_gdn_pre_fuse > 0 && T == 4 && io.pass != Pass::Prefill && w.qkv.k == dims::kHidden &&
         w.z.k == dims::kHidden && w.qkv.k_bits == w.z.k_bits && w.qkv.k_bits >= 5 &&
         w.qkv.n == dims::kGdnConvChannels) {
         k::exl3_gdn_pre_c14(ws.mix_bf16, T, exl3_view(w.qkv), exl3_view(w.z), w.ab.data, ws.qkvz,
@@ -839,8 +872,13 @@ void Forward::exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s) {
             k::gdn_out_norm_rot_exl3(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows,
                                      w.norm.data, kw_out.suh, xr_out, T, s);
             mark(8);
-            k::exl3_dense_gemv(xr_out, T, kw_out, part_o, s);
-            k::exl3_dense_out_had(part_o, T, kw_out, k::linear_gr_write(ws.X, ws.inj), s);
+            if (k::exl3_dense_gemv_had8_supported(kw_out, T)) {
+                k::exl3_dense_gemv_had8(xr_out, T, kw_out, k::linear_gr_write(ws.X, ws.inj), part_o,
+                                        s);
+            } else {
+                k::exl3_dense_gemv(xr_out, T, kw_out, part_o, s);
+                k::exl3_dense_out_had(part_o, T, kw_out, k::linear_gr_write(ws.X, ws.inj), s);
+            }
         } else {
             k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows,
                             w.norm.data, ws.normed, T, s);
@@ -909,13 +947,30 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     mark(0);
     exl3_linear(w.q, ws.mix_bf16, T, k::linear_store_bf16(ws.q_stage), s);
     mark(1);
+    static const bool qsa_kv_cb2 = [] {
+        const char* v = std::getenv("QWR_QSA_KV_CB2");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     static const bool qsa_kvi_fuse = [] {
         const char* v = std::getenv("QWR_SUP7_QSA_KVI_FUSE");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    if (qsa_kvi_fuse && T >= 2 && T <= 8 && w.k.k_bits >= 5 && w.k.k_bits == w.v.k_bits &&
-        w.k.k_bits == w.idx_qk.k_bits && w.k.k == dims::kHidden && w.v.k == dims::kHidden &&
-        w.idx_qk.k == dims::kHidden) {
+    const bool kv_cb2_ok =
+        qsa_kv_cb2 && T >= 2 && T <= 8 && w.k.mul1 && w.v.mul1 && !w.k.half_k && !w.v.half_k &&
+        w.k.k_bits == 5 && w.v.k_bits == 5 && w.k.k == dims::kHidden && w.v.k == dims::kHidden &&
+        w.k.n == dims::kQsaKvHeads * dims::kQsaHeadDim &&
+        w.v.n == dims::kQsaKvHeads * dims::kQsaHeadDim;
+    if (kv_cb2_ok) {
+        k::exl3_qsa_kv_cb2_sup(ws.mix_bf16, T, exl3_view(w.k), exl3_view(w.v), ws.k, ws.attn,
+                               ws.linear_ws, ws.linear_ws_bytes, s);
+        mark(2);
+        mark(3);
+        exl3_linear(w.idx_qk, ws.mix_bf16, T, k::linear_store_bf16(ws.idx), s);
+        mark(4);
+    } else if (qsa_kvi_fuse && T >= 2 && T <= 8 && w.k.k_bits >= 5 &&
+               w.k.k_bits == w.v.k_bits && w.k.k_bits == w.idx_qk.k_bits &&
+               w.k.k == dims::kHidden && w.v.k == dims::kHidden &&
+               w.idx_qk.k == dims::kHidden) {
         k::exl3_qsa_kvi_sup7(ws.mix_bf16, T, exl3_view(w.k), exl3_view(w.v), exl3_view(w.idx_qk),
                              ws.k, ws.attn, ws.idx, ws.linear_ws, ws.linear_ws_bytes, s);
         mark(2);
@@ -976,7 +1031,12 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T,
                          ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows, true);
         mark(8);
-        exl3_linear(w.o, ws.attn, T, k::linear_gr_write(X, ws.inj), s);
+        if (!(io.pass != Pass::Prefill &&
+              k::exl3_dense_linear_had8(ws.attn, T, exl3_view(w.o),
+                                        k::linear_gr_write(X, ws.inj), ws.linear_ws,
+                                        ws.linear_ws_bytes, s))) {
+            exl3_linear(w.o, ws.attn, T, k::linear_gr_write(X, ws.inj), s);
+        }
         mark(9);
         if (prof && io.pass == Pass::Prefill) {
             (void)hipStreamSynchronize(s);
@@ -997,7 +1057,11 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
                      ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows);
     mark(8);
-    exl3_linear(w.o, ws.attn, T, k::linear_gr_write(X, ws.inj), s);
+    if (!(io.pass != Pass::Prefill &&
+          k::exl3_dense_linear_had8(ws.attn, T, exl3_view(w.o), k::linear_gr_write(X, ws.inj),
+                                    ws.linear_ws, ws.linear_ws_bytes, s))) {
+        exl3_linear(w.o, ws.attn, T, k::linear_gr_write(X, ws.inj), s);
+    }
     mark(9);
     if (prof && (io.pass == Pass::Decode || io.pass == Pass::Verify)) {
         (void)hipStreamSynchronize(s);
@@ -1131,6 +1195,30 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
         w.shared_gate_w.k_bits == 6 && w.shared_up_w.k_bits == 6 && w.shared_down_w.k_bits == 6 &&
         k::exl3_trellis_layout() == k::kExl3TrellisLayoutStrip &&
         w.experts.gate.k_bits <= 4 && w.experts.down.k_bits <= 4;
+    const k::Exl3Experts ex = exl3_experts(w.experts);
+    // QWR_C26_SHARED_VERIFY_FUSE=1 (default OFF): T=4 shared+routed verify horizontal fusion.
+    // The shared 5-bit mul1 gate/up rows run inside the routed WMMA verify up launch (inline
+    // SwiGLU last-arrival epilogue) and the shared down rows inside the routed down launch; the
+    // old 3-launch SUP6 path remains the fallback and bit-parity reference.
+    static const bool c26_shared_verify_env = [] {
+        const char* v = std::getenv("QWR_C26_SHARED_VERIFY_FUSE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    const bool shv_ok =
+        c26_shared_verify_env && shexp_sup6 && !overlap && !moe_horiz && !moe_horiz6 && T == 4 &&
+        io.pass == Pass::Verify && ws.shared_h != nullptr &&
+        ws.exl3_shared_t1.part_gu != nullptr && ws.exl3_shared_t1.part_down != nullptr &&
+        ws.exl3_shared_t1.ctr != nullptr &&
+        k::exl3_moe_shared_verify_ok(ex, exl3_view(w.shared_gate_w), exl3_view(w.shared_up_w),
+                                     exl3_view(w.shared_down_w));
+    k::Exl3SharedVerifyArgs shv{};
+    if (shv_ok) {
+        shv.gate = exl3_view(w.shared_gate_w);
+        shv.up   = exl3_view(w.shared_up_w);
+        shv.down = exl3_view(w.shared_down_w);
+        shv.ws   = ws.exl3_shared_t1;
+        shv.act  = ws.shared_h;
+    }
     if (moe_horiz) {
         if (!gate_fused) k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
         mark(2);
@@ -1148,13 +1236,17 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     } else if (shexp_sup6) {
         if (!gate_fused) k::gr_gate_f32(w.shared_gate.data, ws.mix_bf16, T, ws.shexp_gate, s);
         mark(2);
-        const auto shared_stream = overlap ? ctx_.bg_stream : s;
-        if (overlap) check(hipStreamWaitEvent(shared_stream, bg_fork_, 0), "shared wait input");
-        shared_t1_dn_slices = k::exl3_shared_sup6_pre(
-            reinterpret_cast<const Bf16*>(ws.mix_bf16), T, exl3_view(w.shared_gate_w),
-            exl3_view(w.shared_up_w), exl3_view(w.shared_down_w), ws.shared_h, ws.exl3_shared_t1,
-            shared_stream);
-        if (overlap) check(hipEventRecord(bg_join_, shared_stream), "shared output ready");
+        if (shv_ok) {
+            shared_t1_dn_slices = 2;
+        } else {
+            const auto shared_stream = overlap ? ctx_.bg_stream : s;
+            if (overlap) check(hipStreamWaitEvent(shared_stream, bg_fork_, 0), "shared wait input");
+            shared_t1_dn_slices = k::exl3_shared_sup6_pre(
+                reinterpret_cast<const Bf16*>(ws.mix_bf16), T, exl3_view(w.shared_gate_w),
+                exl3_view(w.shared_up_w), exl3_view(w.shared_down_w), ws.shared_h,
+                ws.exl3_shared_t1, shared_stream);
+            if (overlap) check(hipEventRecord(bg_join_, shared_stream), "shared output ready");
+        }
         mark(3);
         mark(4);
         mark(5);
@@ -1220,7 +1312,6 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     }
     mark(7);
     if (io.phase_ticks && T == 1) step_tick(io.phase_ticks + 3, s);
-    const k::Exl3Experts ex = exl3_experts(w.experts);
     const auto* xq = reinterpret_cast<const Bf16*>(ws.mix_bf16);
     if (io.pass == Pass::Prefill) {
         k::exl3_moe_prefill(xq, T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s);
@@ -1239,13 +1330,13 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
                                               ws.exl3_shared_t1, ws.y_shared, ws.inj, X,
                                               ws.exl3_moe, s);
     } else {
-        k::exl3_moe_up_decode(xq, T, ex, ws.exl3_moe, s);
+        k::exl3_moe_up_decode(xq, T, ex, ws.exl3_moe, s, shv_ok ? &shv : nullptr);
         const bool fold_shared = shexp_bw || shexp_sup6;
         if (overlap) check(hipStreamWaitEvent(s, bg_join_, 0), "combine wait shared");
         k::exl3_moe_down_combine_decode(
             T, ex, ws.y_shared, ws.inj, X, ws.exl3_moe, s,
             fold_shared ? ws.exl3_shared_t1.part_down : nullptr, shared_t1_dn_slices,
-            fold_shared ? exl3_view(w.shared_down_w).svh : nullptr);
+            fold_shared ? exl3_view(w.shared_down_w).svh : nullptr, shv_ok ? &shv : nullptr);
     }
     mark(8);
     if (prof_on) {
@@ -1394,6 +1485,10 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
     exl3_gr_read(m.layer.attn_gr, ws.X_mtp, T, ws.mix_bf16, s);
     // The EXL3 QSA path writes query|gate into ws.q_stage with stride kQsaQProjRows (8192).
     exl3_linear(w.q, ws.mix_bf16, T, k::linear_store_bf16(ws.q_stage), s);
+    static const bool qsa_kv_cb2 = [] {
+        const char* v = std::getenv("QWR_QSA_KV_CB2");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     static const bool qsa_kvi_fuse = [] {
         const char* v = std::getenv("QWR_SUP7_QSA_KVI_FUSE");
         return v != nullptr && std::atoi(v) != 0;
@@ -1402,9 +1497,19 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
         const char* v = std::getenv("QWR_C14_MTP_FAST");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
-    if (qsa_kvi_fuse && ((T >= 2 && T <= 6) || (c14_mtp_fast && T == 1)) && w.k.k_bits >= 5 &&
-        w.k.k_bits == w.v.k_bits && w.k.k_bits == w.idx_qk.k_bits && w.k.k == dims::kHidden &&
-        w.v.k == dims::kHidden && w.idx_qk.k == dims::kHidden) {
+    const bool kv_cb2_ok =
+        qsa_kv_cb2 && T >= 2 && T <= 8 && w.k.mul1 && w.v.mul1 && !w.k.half_k && !w.v.half_k &&
+        w.k.k_bits == 5 && w.v.k_bits == 5 && w.k.k == dims::kHidden && w.v.k == dims::kHidden &&
+        w.k.n == dims::kQsaKvHeads * dims::kQsaHeadDim &&
+        w.v.n == dims::kQsaKvHeads * dims::kQsaHeadDim;
+    if (kv_cb2_ok) {
+        k::exl3_qsa_kv_cb2_sup(ws.mix_bf16, T, exl3_view(w.k), exl3_view(w.v), ws.k, ws.attn,
+                               ws.linear_ws, ws.linear_ws_bytes, s);
+        exl3_linear(w.idx_qk, ws.mix_bf16, T, k::linear_store_bf16(ws.idx), s);
+    } else if (qsa_kvi_fuse && ((T >= 2 && T <= 6) || (c14_mtp_fast && T == 1)) &&
+               w.k.k_bits >= 5 && w.k.k_bits == w.v.k_bits &&
+               w.k.k_bits == w.idx_qk.k_bits && w.k.k == dims::kHidden &&
+               w.v.k == dims::kHidden && w.idx_qk.k == dims::kHidden) {
         k::exl3_qsa_kvi_sup7(ws.mix_bf16, T, exl3_view(w.k), exl3_view(w.v), exl3_view(w.idx_qk),
                              ws.k, ws.attn, ws.idx, ws.linear_ws, ws.linear_ws_bytes, s);
     } else {
@@ -1853,8 +1958,17 @@ void Forward::dflash_draft_block(const std::int32_t* anchor_dev, const std::int3
 void lm_head_shortlist(const Exl3Weight& w, const Bf16* mix, std::int32_t rows, std::int32_t n_cols,
                        float* logits, void* workspace, std::size_t workspace_bytes,
                        hipStream_t s) {
+    static const bool prof = std::getenv("QWR_PROFILE_HEAD") != nullptr;
+    if (prof) check(hipStreamSynchronize(s), "profile shortlist start");
+    const auto t0 = std::chrono::steady_clock::now();
     k::exl3_linear_cols(mix, rows, exl3_view(w), n_cols, k::linear_store_f32(logits), workspace,
                         workspace_bytes, s);
+    if (prof) {
+        check(hipStreamSynchronize(s), "profile shortlist end");
+        const auto t1 = std::chrono::steady_clock::now();
+        std::printf("[prof shortlist] rows=%d cols=%d %.2f ms\n", rows, n_cols,
+                    std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
 }
 
 }  // namespace qwr::model

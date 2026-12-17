@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // Device-side glue for decode/verify steps. All fused kernels are single-workgroup (grid = 1):
 // gfx1101 does not guarantee cross-CTA co-residency once grid > CUs x waves, so the CUDA port's
@@ -102,7 +102,7 @@ static_assert(offsetof(StepOutDev, target_gap) == offsetof(qwr::StepOut, target_
 // sampler's fixed width); a proposal q may retain up to kProposalSupportCap = 32 candidates. The
 // sorted union and residual live in `SpecCandidateUnion` (up to 52 ids).
 //
-// Exactness condition: if p and q are built by `spec_normalize_sorted`
+// Exactness condition (see WAVE_W4_SPEC_C.md): if p and q are built by `spec_normalize_sorted`
 // from identical truncation rules, d ~ q, and u is independent of d, then
 //   P(X=x) = q(x) min(1, p(x)/q(x)) + TV(p,q) * max(0, p(x)-q(x)) / TV(p,q) = p(x).
 // q may have support outside p (those ids enter the union with p = 0 and residual 0); p may have
@@ -319,7 +319,7 @@ QWR_STEP_SPEC_HD inline std::int32_t spec_support_find(const kernels::DraftDistr
     return -1;
 }
 
-// Proposal contract shared by the verifier and the tests: n in [1,32], ids distinct,
+// Proposal contract shared by the verifier and the tests (WAVE W5 Â§4): n in [1,32], ids distinct,
 // probabilities strictly positive, descending, and summing to one within float tolerance. A
 // distribution that fails this was not the distribution the draft was drawn from, so exactness is
 // not defined; the verifier rejects such a draft instead of silently renormalizing it.

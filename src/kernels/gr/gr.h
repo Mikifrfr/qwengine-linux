@@ -88,6 +88,16 @@ void gr_norm_inject_dense(const float* X, std::int32_t tokens, const float* hc_n
                           const hip_bfloat16* inject, float* Xn, hip_bfloat16* Xn_bf16,
                           float* inj_raw, float* inj_final, hipStream_t stream);
 
+// Single-launch persistent fused dense-f16 GR read (norm+inject -> down+SiLU -> up+GrMix).
+// Replaces gr_norm_inject_dense + linear_f16_gr_down + linear_f16_gr_up_mix for T = 1..8 with
+// the exact same per-value arithmetic and reduction order. Returns false without launching when
+// the occupancy/workspace gate does not hold (caller keeps the three-launch fallback).
+bool gr_dense_f16_fused(const float* X, std::int32_t tokens, const float* hc_norm,
+                        const hip_bfloat16* inject, const void* down_f16, const void* up_f16,
+                        float* Xn, hip_bfloat16* Xn_bf16, float* lo,
+                        hip_bfloat16* lo_bf16, float* inj_raw, float* inj_final,
+                        hip_bfloat16* mix_out, std::int32_t out_ld, hipStream_t stream);
+
 // ------------------------------------------------------------- fused EXL3 GR read (decode, T <= 8)
 // These three kernels fold the GR-only work around the two EXL3 GEMVs. Each fused kernel performs
 // exactly the arithmetic of the launch pair(s) it replaces, in the same order and with the same

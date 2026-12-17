@@ -16,11 +16,11 @@ Reference machine: CachyOS Linux (`6.18.67-1-cachyos-lts`), AMD Radeon RX 7800 X
 
 Model: `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-16GB` (EXL3 v2: `mul1` CB=2 dense weights, 2.5 bpw
 half-rate experts, f16 GR/PLE, 6-bit `lm_head`). The MTP chat row uses the optimized exact stack
-in `tools/linux_env.sh`; the plain bench and prefill rows use the default `QWR_EXL3_V2=1` path.
+in `tools/linux_env.sh`; the plain bench and prefill rows use the default `QWR_EXL3_V2=1` path. The 130.52 t/s chat row uses the retained exact decode stack (v2f direct trellis loads, C26 shared-verify fusion, folded down rotation, fused GDN/QSA dense GEMV+out_had, tree16 draft selector, SUP_FORK) and was A/B-verified against the pinned 9a4869b control (116.21 / 113.26 t/s) with byte-identical outputs and 23/23 ctest.
 
 | path | measured |
 |---|---:|
-| Temperature-1.0 multilingual chat, exact MTP tree4 (32K ctx, 5 English/Polish chats, 5 runs) | **108.46 t/s median** (σ 0.32, range 107.80–108.60), **44.1%** acceptance (303/687) |
+| Temperature-1.0 multilingual chat, exact MTP tree4 (32K ctx, 5 English/Polish chats, 5 runs) | **130.52 t/s median** (σ 0.33, range 130.14–130.90), **44.1%** acceptance (303/687) |
 | Plain greedy decode benchmark (`-p 512 -n 16 --ctx 8192`) | **74.2 t/s**, 14.38 ms/round; exact tokens `62 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16` |
 | Prefill, 512-token chunk | **2,135.5 t/s** |
 | Prefill, 64K context (`-p 65536 --ctx 69632`) | **1,667.5 t/s** |

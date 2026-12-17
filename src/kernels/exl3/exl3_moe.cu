@@ -121,6 +121,15 @@ int g_t1_bw_dn_slices = 0;
 // the batched verify path writes ws.act and leaves the work list in ws.uniq/uniq_mask/uniq_n) so
 // the down call must know to take the fast down path.
 bool g_v2f_up_ran = false;
+bool g_v2f_rot_dn_ran = false;
+
+bool v2f_rot_dn_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_V2F_ROT_DN");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
 
 bool fuse_t1_enabled() {
     const char* v = std::getenv("QWR_MOE_FUSE_T1");
@@ -7030,29 +7039,108 @@ __device__ __forceinline__ void verify_pair_words(u32 ox, u32 oy, int i0, int i1
     w1 = (i1 & 1) ? y1 : x1;
 }
 
+// Shared-expert horizontal verify helpers: exact copies of the dense scorer's 5-bit CB=2 reader
+// primitives (exl3_linear.cu anonymous namespace), used only when QWR_C26_SHARED_VERIFY_FUSE=1.
+__device__ __forceinline__ float shv_dpp_xor1(float v) {
+#if __has_builtin(__builtin_amdgcn_mov_dpp)
+    return __builtin_amdgcn_mov_dpp(v, 0xB1u, 0xFu, 0xFu, false);
+#else
+    return __shfl_xor(v, 1);
+#endif
+}
+__device__ __forceinline__ float shv_dpp_xor2(float v) {
+#if __has_builtin(__builtin_amdgcn_mov_dpp)
+    return __builtin_amdgcn_mov_dpp(v, 0x4Eu, 0xFu, 0xFu, false);
+#else
+    return __shfl_xor(v, 2);
+#endif
+}
+__device__ __forceinline__ void shv_dword_field_words(u32 w0, u32 w1, u32 w2, int qsh,
+                                                      u32 (&f)[3]) {
+    const bool hi = qsh >= 32;
+    const int sh  = qsh & 31;
+    const u32 h0  = hi ? w0 : w1;
+    const u32 l0  = hi ? w1 : w2;
+    const u32 h1  = hi ? 0u : w0;
+    const u32 l1  = hi ? w0 : w1;
+    f[0]          = __builtin_amdgcn_alignbit(h0, l0, sh);
+    f[1]          = __builtin_amdgcn_alignbit(h1, l1, sh);
+    f[2]          = hi ? 0u : (w0 >> sh);
+}
+template <int bits>
+__device__ __forceinline__ void shv_dword_field_states(const u32 (&f)[3], u32 (&s)[8]) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int off = j * bits;
+        u32 v;
+        if (off + 16 <= 32) {
+            v = (f[0] >> off) & 0xffffu;
+        } else if (off < 32) {
+            v = __builtin_amdgcn_alignbit(f[1], f[0], off) & 0xffffu;
+        } else if (off + 16 <= 64) {
+            v = (f[1] >> (off - 32)) & 0xffffu;
+        } else if (off < 64) {
+            v = __builtin_amdgcn_alignbit(f[2], f[1], off - 32) & 0xffffu;
+        } else {
+            v = (f[2] >> (off - 64)) & 0xffffu;
+        }
+        s[7 - j] = v;
+    }
+}
+template <int bits, int CB>
+__device__ __forceinline__ void shv_dword_field_frags(const u32 (&f)[3], __half2 (&h)[4]) {
+    u32 s[8];
+    shv_dword_field_states<bits>(f, s);
+    if constexpr (CB == 2) {
+        h[0] = exl3::mul1_2(s[0], s[1]);
+        h[1] = exl3::mul1_2(s[2], s[3]);
+        h[2] = exl3::mul1_2(s[4], s[5]);
+        h[3] = exl3::mul1_2(s[6], s[7]);
+    } else {
+        h[0] = exl3::mcg_2_perm(s[0], s[1]);
+        h[1] = exl3::mcg_2_perm(s[2], s[3]);
+        h[2] = exl3::mcg_2_perm(s[4], s[5]);
+        h[3] = exl3::mcg_2_perm(s[6], s[7]);
+    }
+}
+__device__ __forceinline__ std::uint32_t shv_pack2(std::uint16_t lo, std::uint16_t hi) {
+    return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
+}
+
 // Numerics: the WMMA 16-k fp32 accumulation order differs from the scalar fdot2 chain of
 // up_t1_kernel / down_t1_kernel, so act/yrot/X are close to the slow path (same fp32 precision
 // class, not bit-exact; bf16 act roundings may differ on a few elements) rather than bit-equal.
 // Acceptance vs the per-token/slow path is the usual verify tolerance: rel_rms <= 1e-3 for act,
 // yrot and X (per-row bound 1e-2), matching the mcg verify WMMA path; over many layers the fp32
 // regroup can still flip occasional bf16 roundings and diverge from the scalar reference.
-template <int Bits, bool Half>
+template <int Bits, bool Half, bool SharedFuse = false, bool Direct = false>
 __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
     const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act,
-    std::int32_t layout) {
-    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    std::int32_t layout, const Bf16* __restrict__ sh_x, Exl3Weight sh_gate, Exl3Weight sh_up,
+    float* __restrict__ sh_part_gu, std::uint32_t* __restrict__ sh_ctr,
+    Bf16* __restrict__ sh_act, std::uint16_t* __restrict__ xr_dn) {
     struct KStage {
         __half sA[2][kVerifyRows][kVerifyPitch];
         __half sB[kWarps][16][kVerifySb];
         std::int32_t sSlot[kVerifyRows];
         std::int32_t sRows;
     };
+    struct SharedXu {
+        std::uint32_t x[4][128];
+    };
+    struct SharedEpi {
+        float g[4][128];
+        float u[4][128];
+    };
     __shared__ __align__(16) union {
         KStage k;
         float sY[2][kVerifyRows][128];
+        SharedXu shx;
+        SharedEpi she;
     } sm;
+    __shared__ int s_sh_win;
     auto& sA    = sm.k.sA;
     auto& sB    = sm.k.sB;
     auto& sSlot = sm.k.sSlot;
@@ -7062,7 +7150,200 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int col0 = static_cast<int>(blockIdx.x) * 128;
-    const int e    = uniq[blockIdx.y];
+
+    if constexpr (SharedFuse) {
+        if (static_cast<int>(blockIdx.y) >= nslots) {
+            const int sy       = static_cast<int>(blockIdx.y) - nslots;  // 0..15
+            const int sh_slice = sy & 7;
+            const bool sh_is_up = sy >= 8;
+            const __half* sh_suh = sh_is_up ? sh_up.suh : sh_gate.suh;
+            const std::uint16_t* sh_trellis = sh_is_up ? sh_up.trellis : sh_gate.trellis;
+            const __half* sh_svh = sh_is_up ? sh_up.svh : sh_gate.svh;
+            const int g_sh = lane >> 2;
+            const int a_sh = lane & 3;
+            const int kt_begin = sh_slice * 16;
+            const int avail    = 16;
+            const int nchunk   = 2;
+            const int ntiles   = 32;
+            constexpr int kWords = 40;
+            constexpr int kTokens = 4;
+            constexpr int kShN = 512;
+            constexpr int kSlices = 8;
+            const std::size_t plane = static_cast<std::size_t>(kSlices) * kTokens * kShN;
+
+            for (int c = warp; c < nchunk; c += kWarps) {
+                const int kbase = kt_begin * 16 + c * 128;
+#pragma unroll
+                for (int t = 0; t < kTokens; ++t) {
+                    const Bf16* src  = sh_x + static_cast<std::size_t>(t) * kHid + kbase;
+                    const __half* su = sh_suh + kbase;
+                    float v[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int idx = lane * 4 + i;
+                        v[i]          = bf16_to_float_d(src[idx]) * __half2float(su[idx]);
+                    }
+                    exl3::had128_wave_scaled(v, lane);
+                    auto* p = reinterpret_cast<std::uint32_t*>(&sm.shx.x[t][c * 64]) + lane * 2;
+                    p[0]    = shv_pack2(h_bits(__float2half_rn(v[0])),
+                                        h_bits(__float2half_rn(v[1])));
+                    p[1]    = shv_pack2(h_bits(__float2half_rn(v[2])),
+                                        h_bits(__float2half_rn(v[3])));
+                }
+            }
+            __syncthreads();
+
+            float acc[kTokens][2];
+#pragma unroll
+            for (int t = 0; t < kTokens; ++t) acc[t][0] = acc[t][1] = 0.0f;
+            auto dot = [&](int ktl, const __half2 (&f)[4]) {
+                const int off = ktl * 8 + a_sh;
+#pragma unroll
+                for (int t = 0; t < kTokens; ++t) {
+                    const std::uint32_t* xp = &sm.shx.x[t][off];
+                    const __half2 xa = *reinterpret_cast<const __half2*>(xp);
+                    const __half2 xb = *reinterpret_cast<const __half2*>(xp + 4);
+                    acc[t][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[t][0], false);
+                    acc[t][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[t][0], false);
+                    acc[t][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[t][1], false);
+                    acc[t][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[t][1], false);
+                }
+            };
+            const u32* tbase = reinterpret_cast<const u32*>(sh_trellis);
+            const std::size_t tile_stride = static_cast<std::size_t>(ntiles) * kWords;
+            const int ntile_sh = (col0 >> 4) + warp;
+            const u32* tile0 =
+                tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile_sh) * kWords;
+            const u32* last = tile0 + static_cast<std::size_t>(avail - 1) * tile_stride;
+            const int at = lane * 8 * 5 + 5 - 16;
+            const int r0 = at >> 5;
+            const int o0 = at & 31;
+            int p = r0 & ~1;
+            if (p < 0) p += kWords;
+            int q = p + 2;
+            if (q >= kWords) q -= kWords;
+            const bool odd = (r0 & 1) != 0;
+            const int qsh  = 80 - o0 - 7 * 5;
+            auto load = [&](const u32* t, uint2& av, uint2& bv) {
+                av = *reinterpret_cast<const uint2*>(t + p);
+                bv = *reinterpret_cast<const uint2*>(t + q);
+            };
+            auto frags = [&](const uint2& av, const uint2& bv, __half2 (&f)[4]) {
+                const u32 w0 = odd ? av.y : av.x;
+                const u32 w1 = odd ? bv.x : av.y;
+                const u32 w2 = odd ? bv.y : bv.x;
+                u32 fw[3];
+                shv_dword_field_words(w0, w1, w2, qsh, fw);
+                shv_dword_field_frags<5, 2>(fw, f);
+            };
+            const u32* tp = tile0;
+            uint2 A[2], B[2];
+#pragma unroll
+            for (int d = 0; d < 2; ++d) {
+                const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+                if (src > last) src = last;
+                load(src, A[d], B[d]);
+            }
+            int ktl = 0;
+            for (; ktl + 2 <= avail; ktl += 2) {
+                const int lim = avail - 1 - ktl;
+#pragma unroll
+                for (int d = 0; d < 2; ++d) {
+                    const int pd = (2 + d) <= lim ? (2 + d) : lim;
+                    const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
+                    uint2 An, Bn;
+                    load(src, An, Bn);
+                    __half2 f[4];
+                    frags(A[d], B[d], f);
+                    dot(ktl + d, f);
+                    A[d] = An;
+                    B[d] = Bn;
+                }
+                tp += static_cast<std::size_t>(2) * tile_stride;
+            }
+            for (; ktl < avail; ++ktl) {
+                uint2 Av, Bv;
+                load(tp, Av, Bv);
+                __half2 f[4];
+                frags(Av, Bv, f);
+                dot(ktl, f);
+                tp += tile_stride;
+            }
+#pragma unroll
+            for (int t = 0; t < kTokens; ++t) {
+                acc[t][0] += shv_dpp_xor1(acc[t][0]);
+                acc[t][0] += shv_dpp_xor2(acc[t][0]);
+                acc[t][1] += shv_dpp_xor1(acc[t][1]);
+                acc[t][1] += shv_dpp_xor2(acc[t][1]);
+            }
+            if (a_sh == 0) {
+                const int col = ntile_sh * 16 + g_sh;
+                float* part_base = sh_is_up ? (sh_part_gu + plane) : sh_part_gu;
+                float* part_slice =
+                    part_base + static_cast<std::size_t>(sh_slice) * kTokens * kShN;
+#pragma unroll
+                for (int t = 0; t < kTokens; ++t) {
+                    float* dst = part_slice + static_cast<std::size_t>(t) * kShN + col;
+                    dst[0]     = acc[t][0];
+                    dst[8]     = acc[t][1];
+                }
+            }
+            __threadfence();
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                s_sh_win = (atomicInc(reinterpret_cast<unsigned*>(sh_ctr + (col0 >> 7)), 15u) ==
+                            15u)
+                               ? 1
+                               : 0;
+            }
+            __syncthreads();
+            if (!s_sh_win) return;
+            __threadfence();
+            {
+                const int row     = warp & 3;
+                const bool is_up  = warp >= 4;
+                const float* pbase = is_up ? (sh_part_gu + plane) : sh_part_gu;
+                const __half* sv  = (is_up ? sh_up.svh : sh_gate.svh) + col0;
+                float v[4]        = {0.0f, 0.0f, 0.0f, 0.0f};
+                const float* p    = pbase + static_cast<std::size_t>(row) * kShN + col0 +
+                                 lane * 4;
+#pragma unroll 4
+                for (int s = 0; s < kSlices; ++s) {
+                    const float* q = p + static_cast<std::size_t>(s) * kTokens * kShN;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) v[i] += q[i];
+                }
+                exl3::had128_wave_scaled(v, lane);
+                float y[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float raw = v[i] * __half2float(sv[lane * 4 + i]);
+                    y[i] = bf16_to_float_d(bf16_dev_from_bits(bf16_bits_of(raw)));
+                }
+                if (is_up) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) sm.she.u[row][lane * 4 + i] = y[i];
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) sm.she.g[row][lane * 4 + i] = y[i];
+                }
+                __syncthreads();
+                if (warp < 4) {
+                    auto* dst = reinterpret_cast<std::uint16_t*>(sh_act) +
+                                static_cast<std::size_t>(warp) * kShN + col0;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int c   = lane * 4 + i;
+                        const float g = sm.she.g[warp][c];
+                        dst[c]        = bf16_bits_of(g / (1.0f + __expf(-g)) * sm.she.u[warp][c]);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    const int e = uniq[blockIdx.y];
     const std::uint64_t* mask = uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
     mask_slots_to_lds(mask, sSlot, &sRows);
     __syncthreads();
@@ -7106,12 +7387,20 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
     wmma::FragmentC acc_u{};
 
     // Two tiles in flight per projection, same ping-pong schedule as the mcg verify kernel.
-    uint2 cgp = verify_tile_pair<Bits, Half>(tgw, lane);
-    uint2 cup = verify_tile_pair<Bits, Half>(tuw, lane);
     const std::size_t d1 = static_cast<std::size_t>(tadv);
-    uint2 dgp = verify_tile_pair<Bits, Half>(tgw + d1, lane);
-    uint2 dup = verify_tile_pair<Bits, Half>(tuw + d1, lane);
-    u32 cg0, cg1, cu0, cu1, dg0, dg1, du0, du1;
+    uint2 cgp{}, cup{}, dgp{}, dup{};
+    u32 cg0 = 0, cg1 = 0, cu0 = 0, cu1 = 0, dg0 = 0, dg1 = 0, du0 = 0, du1 = 0;
+    if constexpr (!Direct) {
+        cgp = verify_tile_pair<Bits, Half>(tgw, lane);
+        cup = verify_tile_pair<Bits, Half>(tuw, lane);
+        dgp = verify_tile_pair<Bits, Half>(tgw + d1, lane);
+        dup = verify_tile_pair<Bits, Half>(tuw + d1, lane);
+    } else {
+        cg0 = tgw[i0]; cg1 = tgw[i1];
+        cu0 = tuw[i0]; cu1 = tuw[i1];
+        dg0 = tgw[d1 + i0]; dg1 = tgw[d1 + i1];
+        du0 = tuw[d1 + i0]; du1 = tuw[d1 + i1];
+    }
 
 #pragma unroll 1
     for (int kb = 0; kb < kb_total; ++kb) {
@@ -7126,27 +7415,41 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
         for (int kk = 0; kk < 8; kk += 2) {
             __half2 fg[4], fu[4];
             const int kt0 = kb * 8 + kk;
-            verify_pair_words(cgp.x, cgp.y, i0, i1, cg0, cg1);
-            verify_pair_words(cup.x, cup.y, i0, i1, cu0, cu1);
+            if constexpr (!Direct) {
+                verify_pair_words(cgp.x, cgp.y, i0, i1, cg0, cg1);
+                verify_pair_words(cup.x, cup.y, i0, i1, cu0, cu1);
+            }
             lane_frags<Bits, Half>(cg0, cg1, sh, fg);
             lane_frags<Bits, Half>(cu0, cu1, sh, fu);
             {
                 const std::size_t noff =
                     static_cast<std::size_t>(std::min(kt0 + 2, kt_total - 1)) * tadv;
-                cgp = verify_tile_pair<Bits, Half>(tgw + noff, lane);
-                cup = verify_tile_pair<Bits, Half>(tuw + noff, lane);
+                if constexpr (!Direct) {
+                    cgp = verify_tile_pair<Bits, Half>(tgw + noff, lane);
+                    cup = verify_tile_pair<Bits, Half>(tuw + noff, lane);
+                } else {
+                    cg0 = tgw[noff + i0]; cg1 = tgw[noff + i1];
+                    cu0 = tuw[noff + i0]; cu1 = tuw[noff + i1];
+                }
             }
             verify_mma2(fg, fu, &sB[warp][0][0], &sA[0][0][kk * 16], &sA[1][0][kk * 16], acc_g,
                         acc_u, g, a);
-            verify_pair_words(dgp.x, dgp.y, i0, i1, dg0, dg1);
-            verify_pair_words(dup.x, dup.y, i0, i1, du0, du1);
+            if constexpr (!Direct) {
+                verify_pair_words(dgp.x, dgp.y, i0, i1, dg0, dg1);
+                verify_pair_words(dup.x, dup.y, i0, i1, du0, du1);
+            }
             lane_frags<Bits, Half>(dg0, dg1, sh, fg);
             lane_frags<Bits, Half>(du0, du1, sh, fu);
             {
                 const std::size_t noff =
                     static_cast<std::size_t>(std::min(kt0 + 3, kt_total - 1)) * tadv;
-                dgp = verify_tile_pair<Bits, Half>(tgw + noff, lane);
-                dup = verify_tile_pair<Bits, Half>(tuw + noff, lane);
+                if constexpr (!Direct) {
+                    dgp = verify_tile_pair<Bits, Half>(tgw + noff, lane);
+                    dup = verify_tile_pair<Bits, Half>(tuw + noff, lane);
+                } else {
+                    dg0 = tgw[noff + i0]; dg1 = tgw[noff + i1];
+                    du0 = tuw[noff + i0]; du1 = tuw[noff + i1];
+                }
             }
             verify_mma2(fg, fu, &sB[warp][0][0], &sA[0][0][(kk + 1) * 16], &sA[1][0][(kk + 1) * 16],
                         acc_g, acc_u, g, a);
@@ -7175,33 +7478,51 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
         }
         exl3::had128_wave_scaled(vg, lane);
         exl3::had128_wave_scaled(vu, lane);
-        std::uint16_t* row =
-            act + static_cast<std::size_t>(rr == 0 ? slot0 : slot1) * ex.gate.n + col0;
+        const std::int32_t slot_id = (rr == 0 ? slot0 : slot1);
+        std::uint16_t* row = act + static_cast<std::size_t>(slot_id) * ex.gate.n + col0;
+        float vr[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c    = lane * 4 + i;
             const float gv = vg[i] * __half2float(svg[c]);
             const float uv = vu[i] * __half2float(svu[c]);
-            row[c]         = bf16_bits_of(silu(gv) * uv);
+            const std::uint16_t ab = bf16_bits_of(silu(gv) * uv);
+            row[c]         = ab;
+            if (xr_dn != nullptr)
+                vr[i] = bf16_to_float_d(bf16_dev_from_bits(ab)) *
+                        __half2float(ex.down.suh[static_cast<std::size_t>(e) * ex.down_suh_stride +
+                                                  col0 + c]);
+        }
+        if (xr_dn != nullptr) {
+            exl3::had128_wave_scaled(vr, lane);
+            __half* dst = reinterpret_cast<__half*>(
+                xr_dn + static_cast<std::size_t>(slot_id) * ex.down.k + col0);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = __float2half_rn(vr[i]);
         }
     }
 }
 
-template <int Bits, bool Half>
-__global__ __launch_bounds__(kThreads) void down_verify_wmma_kernel(
+template <int Bits, bool Half, bool SharedFuse = false, bool Direct = false>
+__global__ __launch_bounds__(kThreads, 4) void down_verify_wmma_kernel(
     const std::uint16_t* __restrict__ xr_rot, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
-    const std::int32_t* __restrict__ uniq_n, float* __restrict__ yrot, std::int32_t layout) {
-    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    const std::int32_t* __restrict__ uniq_n, float* __restrict__ yrot, std::int32_t layout,
+    std::int32_t nslots, const Bf16* __restrict__ sh_act, Exl3Weight sh_down,
+    float* __restrict__ sh_part_down) {
     struct KStage {
         __half sA[kVerifyRows][kVerifyPitch];
         __half sB[kWarps][16][kVerifySb];
         std::int32_t sSlot[kVerifyRows];
         std::int32_t sRows;
     };
+    struct SharedXu {
+        std::uint32_t x[4][128];
+    };
     __shared__ __align__(16) union {
         KStage k;
         float sY[kVerifyRows][128];
+        SharedXu shx;
     } sm;
     auto& sA    = sm.k.sA;
     auto& sB    = sm.k.sB;
@@ -7212,7 +7533,144 @@ __global__ __launch_bounds__(kThreads) void down_verify_wmma_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int col0 = static_cast<int>(blockIdx.x) * 128;
-    const int e    = uniq[blockIdx.y];
+
+    if constexpr (SharedFuse) {
+        if (static_cast<int>(blockIdx.y) >= nslots) {
+            const int sh_slice = static_cast<int>(blockIdx.y) - nslots;  // 0..1
+            const __half* sh_suh = sh_down.suh;
+            const std::uint16_t* sh_trellis = sh_down.trellis;
+            const int g_sh = lane >> 2;
+            const int a_sh = lane & 3;
+            const int kt_begin = sh_slice * 16;
+            const int avail    = 16;
+            const int nchunk   = 2;
+            const int ntiles   = 128;
+            constexpr int kWords = 40;
+            constexpr int kTokens = 4;
+            constexpr int kShK = 512;
+            constexpr int kShN = 2048;
+
+            for (int c = warp; c < nchunk; c += kWarps) {
+                const int kbase = kt_begin * 16 + c * 128;
+#pragma unroll
+                for (int t = 0; t < kTokens; ++t) {
+                    const Bf16* src  = sh_act + static_cast<std::size_t>(t) * kShK + kbase;
+                    const __half* su = sh_suh + kbase;
+                    float v[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int idx = lane * 4 + i;
+                        v[i]          = bf16_to_float_d(src[idx]) * __half2float(su[idx]);
+                    }
+                    exl3::had128_wave_scaled(v, lane);
+                    auto* p = reinterpret_cast<std::uint32_t*>(&sm.shx.x[t][c * 64]) + lane * 2;
+                    p[0]    = shv_pack2(h_bits(__float2half_rn(v[0])),
+                                        h_bits(__float2half_rn(v[1])));
+                    p[1]    = shv_pack2(h_bits(__float2half_rn(v[2])),
+                                        h_bits(__float2half_rn(v[3])));
+                }
+            }
+            __syncthreads();
+
+            float acc[kTokens][2];
+#pragma unroll
+            for (int t = 0; t < kTokens; ++t) acc[t][0] = acc[t][1] = 0.0f;
+            auto dot = [&](int ktl, const __half2 (&f)[4]) {
+                const int off = ktl * 8 + a_sh;
+#pragma unroll
+                for (int t = 0; t < kTokens; ++t) {
+                    const std::uint32_t* xp = &sm.shx.x[t][off];
+                    const __half2 xa = *reinterpret_cast<const __half2*>(xp);
+                    const __half2 xb = *reinterpret_cast<const __half2*>(xp + 4);
+                    acc[t][0] = __builtin_amdgcn_fdot2(f[0], xa, acc[t][0], false);
+                    acc[t][0] = __builtin_amdgcn_fdot2(f[1], xb, acc[t][0], false);
+                    acc[t][1] = __builtin_amdgcn_fdot2(f[2], xa, acc[t][1], false);
+                    acc[t][1] = __builtin_amdgcn_fdot2(f[3], xb, acc[t][1], false);
+                }
+            };
+            const u32* tbase = reinterpret_cast<const u32*>(sh_trellis);
+            const std::size_t tile_stride = static_cast<std::size_t>(ntiles) * kWords;
+            const int ntile_sh = (col0 >> 4) + warp;
+            const u32* tile0 =
+                tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile_sh) * kWords;
+            const u32* last = tile0 + static_cast<std::size_t>(avail - 1) * tile_stride;
+            const int at = lane * 8 * 5 + 5 - 16;
+            const int r0 = at >> 5;
+            const int o0 = at & 31;
+            int p = r0 & ~1;
+            if (p < 0) p += kWords;
+            int q = p + 2;
+            if (q >= kWords) q -= kWords;
+            const bool odd = (r0 & 1) != 0;
+            const int qsh  = 80 - o0 - 7 * 5;
+            auto load = [&](const u32* t, uint2& av, uint2& bv) {
+                av = *reinterpret_cast<const uint2*>(t + p);
+                bv = *reinterpret_cast<const uint2*>(t + q);
+            };
+            auto frags = [&](const uint2& av, const uint2& bv, __half2 (&f)[4]) {
+                const u32 w0 = odd ? av.y : av.x;
+                const u32 w1 = odd ? bv.x : av.y;
+                const u32 w2 = odd ? bv.y : bv.x;
+                u32 fw[3];
+                shv_dword_field_words(w0, w1, w2, qsh, fw);
+                shv_dword_field_frags<5, 2>(fw, f);
+            };
+            const u32* tp = tile0;
+            uint2 A[2], B[2];
+#pragma unroll
+            for (int d = 0; d < 2; ++d) {
+                const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+                if (src > last) src = last;
+                load(src, A[d], B[d]);
+            }
+            int ktl = 0;
+            for (; ktl + 2 <= avail; ktl += 2) {
+                const int lim = avail - 1 - ktl;
+#pragma unroll
+                for (int d = 0; d < 2; ++d) {
+                    const int pd = (2 + d) <= lim ? (2 + d) : lim;
+                    const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
+                    uint2 An, Bn;
+                    load(src, An, Bn);
+                    __half2 f[4];
+                    frags(A[d], B[d], f);
+                    dot(ktl + d, f);
+                    A[d] = An;
+                    B[d] = Bn;
+                }
+                tp += static_cast<std::size_t>(2) * tile_stride;
+            }
+            for (; ktl < avail; ++ktl) {
+                uint2 Av, Bv;
+                load(tp, Av, Bv);
+                __half2 f[4];
+                frags(Av, Bv, f);
+                dot(ktl, f);
+                tp += tile_stride;
+            }
+#pragma unroll
+            for (int t = 0; t < kTokens; ++t) {
+                acc[t][0] += shv_dpp_xor1(acc[t][0]);
+                acc[t][0] += shv_dpp_xor2(acc[t][0]);
+                acc[t][1] += shv_dpp_xor1(acc[t][1]);
+                acc[t][1] += shv_dpp_xor2(acc[t][1]);
+            }
+            if (a_sh == 0) {
+                const int col = ntile_sh * 16 + g_sh;
+                float* part_slice =
+                    sh_part_down + static_cast<std::size_t>(sh_slice) * kTokens * kShN;
+#pragma unroll
+                for (int t = 0; t < kTokens; ++t) {
+                    float* dst = part_slice + static_cast<std::size_t>(t) * kShN + col;
+                    dst[0]     = acc[t][0];
+                    dst[8]     = acc[t][1];
+                }
+            }
+            return;
+        }
+    }
+    if (static_cast<int>(blockIdx.y) >= *uniq_n) return;
+    const int e = uniq[blockIdx.y];
     const std::uint64_t* mask = uniq_mask + static_cast<std::size_t>(blockIdx.y) * kMoeMaskWords;
     mask_slots_to_lds(mask, sSlot, &sRows);
     __syncthreads();
@@ -7247,10 +7705,16 @@ __global__ __launch_bounds__(kThreads) void down_verify_wmma_kernel(
     __syncthreads();
 
     wmma::FragmentC acc{};
-    uint2 vp = verify_tile_pair<Bits, Half>(tdw, lane);
     const std::size_t d1 = static_cast<std::size_t>(tadv);
-    uint2 vp2 = verify_tile_pair<Bits, Half>(tdw + d1, lane);
-    u32 c0, c1, d0, d1w;
+    uint2 vp{}, vp2{};
+    u32 c0 = 0, c1 = 0, d0 = 0, d1w = 0;
+    if constexpr (!Direct) {
+        vp = verify_tile_pair<Bits, Half>(tdw, lane);
+        vp2 = verify_tile_pair<Bits, Half>(tdw + d1, lane);
+    } else {
+        c0 = tdw[i0]; c1 = tdw[i1];
+        d0 = tdw[d1 + i0]; d1w = tdw[d1 + i1];
+    }
 
 #pragma unroll 1
     for (int kb = 0; kb < kb_total; ++kb) {
@@ -7264,20 +7728,22 @@ __global__ __launch_bounds__(kThreads) void down_verify_wmma_kernel(
         for (int kk = 0; kk < 8; kk += 2) {
             __half2 f[4];
             const int kt0 = kb * 8 + kk;
-            verify_pair_words(vp.x, vp.y, i0, i1, c0, c1);
+            if constexpr (!Direct) verify_pair_words(vp.x, vp.y, i0, i1, c0, c1);
             lane_frags<Bits, Half>(c0, c1, sh, f);
             {
                 const std::size_t noff =
                     static_cast<std::size_t>(std::min(kt0 + 2, kt_total - 1)) * tadv;
-                vp = verify_tile_pair<Bits, Half>(tdw + noff, lane);
+                if constexpr (!Direct) vp = verify_tile_pair<Bits, Half>(tdw + noff, lane);
+                else { c0 = tdw[noff + i0]; c1 = tdw[noff + i1]; }
             }
             verify_mma1(f, &sB[warp][0][0], &sA[0][kk * 16], acc, g, a);
-            verify_pair_words(vp2.x, vp2.y, i0, i1, d0, d1w);
+            if constexpr (!Direct) verify_pair_words(vp2.x, vp2.y, i0, i1, d0, d1w);
             lane_frags<Bits, Half>(d0, d1w, sh, f);
             {
                 const std::size_t noff =
                     static_cast<std::size_t>(std::min(kt0 + 3, kt_total - 1)) * tadv;
-                vp2 = verify_tile_pair<Bits, Half>(tdw + noff, lane);
+                if constexpr (!Direct) vp2 = verify_tile_pair<Bits, Half>(tdw + noff, lane);
+                else { d0 = tdw[noff + i0]; d1w = tdw[noff + i1]; }
             }
             verify_mma1(f, &sB[warp][0][0], &sA[0][(kk + 1) * 16], acc, g, a);
         }
@@ -7601,20 +8067,77 @@ void down_t1_launch(bool strip, const Exl3Experts& ex, const Exl3MoeWorkspace& w
     }
 }
 
+inline bool v2f_direct_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_V2F_DIRECT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 template <int Bits, bool Half>
 void up_verify_launch(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
-                      std::int32_t layout, hipStream_t stream) {
+                      std::int32_t layout, hipStream_t stream, std::uint16_t* xr_dn = nullptr) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots));
-    up_verify_wmma_kernel<Bits, Half><<<g, kThreads, 0, stream>>>(
-        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout);
+    if (v2f_direct_enabled()) {
+        up_verify_wmma_kernel<Bits, Half, false, true><<<g, kThreads, 0, stream>>>(
+            ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout, nullptr,
+            Exl3Weight{}, Exl3Weight{}, nullptr, nullptr, nullptr, xr_dn);
+    } else {
+        up_verify_wmma_kernel<Bits, Half, false, false><<<g, kThreads, 0, stream>>>(
+            ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout, nullptr,
+            Exl3Weight{}, Exl3Weight{}, nullptr, nullptr, nullptr, xr_dn);
+    }
+}
+
+template <int Bits, bool Half>
+void up_verify_launch_shared(const Exl3Experts& ex, const Exl3MoeWorkspace& ws,
+                             std::int32_t nslots, std::int32_t layout, const Bf16* x,
+                             const Exl3SharedVerifyArgs& sv, hipStream_t stream,
+                             std::uint16_t* xr_dn = nullptr) {
+    const dim3 g(kUpTiles, static_cast<unsigned>(nslots + 16));
+    if (v2f_direct_enabled()) {
+        up_verify_wmma_kernel<Bits, Half, true, true><<<g, kThreads, 0, stream>>>(
+            ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout, x, sv.gate,
+            sv.up, sv.ws.part_gu, sv.ws.ctr, sv.act, xr_dn);
+    } else {
+        up_verify_wmma_kernel<Bits, Half, true, false><<<g, kThreads, 0, stream>>>(
+            ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout, x, sv.gate,
+            sv.up, sv.ws.part_gu, sv.ws.ctr, sv.act, xr_dn);
+    }
 }
 
 template <int Bits, bool Half>
 void down_verify_launch(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
-                        std::int32_t layout, hipStream_t stream) {
+                        std::int32_t layout, hipStream_t stream,
+                        const std::uint16_t* xr_in = nullptr) {
     const dim3 g(kDnTiles, static_cast<unsigned>(nslots));
-    down_verify_wmma_kernel<Bits, Half><<<g, kThreads, 0, stream>>>(
-        ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot, layout);
+    if (v2f_direct_enabled()) {
+        down_verify_wmma_kernel<Bits, Half, false, true><<<g, kThreads, 0, stream>>>(
+            xr_in != nullptr ? xr_in : ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot,
+            layout, nslots, nullptr, Exl3Weight{}, nullptr);
+    } else {
+        down_verify_wmma_kernel<Bits, Half, false, false><<<g, kThreads, 0, stream>>>(
+            xr_in != nullptr ? xr_in : ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot,
+            layout, nslots, nullptr, Exl3Weight{}, nullptr);
+    }
+}
+
+template <int Bits, bool Half>
+void down_verify_launch_shared(const Exl3Experts& ex, const Exl3MoeWorkspace& ws,
+                               std::int32_t nslots, std::int32_t layout,
+                               const Exl3SharedVerifyArgs& sv, hipStream_t stream,
+                               const std::uint16_t* xr_in = nullptr) {
+    const dim3 g(kDnTiles, static_cast<unsigned>(nslots + 2));
+    if (v2f_direct_enabled()) {
+        down_verify_wmma_kernel<Bits, Half, true, true><<<g, kThreads, 0, stream>>>(
+            xr_in != nullptr ? xr_in : ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot,
+            layout, nslots, sv.act, sv.down, sv.ws.part_down);
+    } else {
+        down_verify_wmma_kernel<Bits, Half, true, false><<<g, kThreads, 0, stream>>>(
+            xr_in != nullptr ? xr_in : ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, ws.yrot,
+            layout, nslots, sv.act, sv.down, sv.ws.part_down);
+    }
 }
 
 template <int Bits, bool Half>
@@ -7661,17 +8184,49 @@ Exl3MoeWorkspace ws_token(const Exl3MoeWorkspace& ws, std::int32_t t) {
 }
 
 void up_impl(const Bf16* x, std::int32_t M, const Exl3Experts& ex, const Exl3MoeWorkspace& ws,
-             hipStream_t stream) {
+             hipStream_t stream, const Exl3SharedVerifyArgs* shv = nullptr) {
     const bool strip = exl3_trellis_layout() == kExl3TrellisLayoutStrip;
     const std::int32_t layout = static_cast<std::int32_t>(exl3_trellis_layout());
     if (M >= 2 && verify_enabled()) {
+        static const bool vprof = std::getenv("QWR_MOE_V2F_PROFILE") != nullptr;
+        static hipEvent_t ev[5] = {};
+        if (vprof && ev[0] == nullptr) {
+            for (auto& e : ev) (void)hipEventCreate(&e);
+            hipFuncAttributes a{};
+            int occ = 0;
+            if (hipFuncGetAttributes(&a, (const void*)up_verify_wmma_kernel<2, true, true>) ==
+                hipSuccess)
+                std::printf("[v2f.up.attr] regs=%d smem=%zu maxthr=%d\n", a.numRegs,
+                            a.sharedSizeBytes, a.maxThreadsPerBlock);
+            if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &occ, (const void*)up_verify_wmma_kernel<2, true, true>, kThreads, 0) ==
+                hipSuccess)
+                std::printf("[v2f.up.occ] blocks/CU=%d\n", occ);
+        }
+        if (vprof) (void)hipEventRecord(ev[0], stream);
         const std::int32_t nslots = M * kTopK;
-        dedup_kernel<<<1, 32, 0, stream>>>(ws.idx, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
         const dim3 rot_grid(static_cast<unsigned>(kHid / 128),
                             static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
-        rot_up_kernel<<<rot_grid, kThreads, 0, stream>>>(x, ex, ws.idx, ws.xr, nslots);
+        if (sup12_rot_dedup_enabled()) {
+            rot_up_dedup_kernel<<<rot_grid, kThreads, 0, stream>>>(
+                x, ex, ws.idx, ws.xr, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
+        } else {
+            dedup_kernel<<<1, 32, 0, stream>>>(ws.idx, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
+            if (vprof) (void)hipEventRecord(ev[1], stream);
+            rot_up_kernel<<<rot_grid, kThreads, 0, stream>>>(x, ex, ws.idx, ws.xr, nslots);
+        }
+        if (vprof) (void)hipEventRecord(ev[2], stream);
+        const bool fold_dn = v2f_rot_dn_enabled() && ex.gate.half_k && M == 4 &&
+                             ws.xr_dn != nullptr;
+        g_v2f_rot_dn_ran = fold_dn;
         if (ex.gate.half_k) {
-            up_verify_launch<2, true>(ex, ws, nslots, layout, stream);
+            if (shv != nullptr && M == 4) {
+                up_verify_launch_shared<2, true>(ex, ws, nslots, layout, x, *shv, stream,
+                                                 fold_dn ? ws.xr_dn : nullptr);
+            } else {
+                up_verify_launch<2, true>(ex, ws, nslots, layout, stream,
+                                          fold_dn ? ws.xr_dn : nullptr);
+            }
         } else {
             switch (ex.gate.k_bits) {
             case 1: up_verify_launch<1, false>(ex, ws, nslots, layout, stream); break;
@@ -7682,6 +8237,27 @@ void up_impl(const Bf16* x, std::int32_t M, const Exl3Experts& ex, const Exl3Moe
         }
         if (hipGetLastError() != hipSuccess) {
             throw std::runtime_error("v2f moe up: verify launch failed");
+        }
+        if (vprof) {
+            (void)hipEventRecord(ev[3], stream);
+            (void)hipStreamSynchronize(stream);
+            float t[3];
+            for (int i = 0; i < 3; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+            int uniq = 0;
+            (void)hipMemcpy(&uniq, ws.uniq_n, 4, hipMemcpyDeviceToHost);
+            int hist[5] = {0, 0, 0, 0, 0};
+            if (uniq > 0 && uniq <= 128) {
+                std::uint64_t masks[256];
+                (void)hipMemcpy(masks, ws.uniq_mask, static_cast<std::size_t>(uniq) * 16,
+                                hipMemcpyDeviceToHost);
+                for (int u = 0; u < uniq; ++u) {
+                    int c = __builtin_popcountll(masks[2 * u]) +
+                            __builtin_popcountll(masks[2 * u + 1]);
+                    hist[c < 4 ? c : 4]++;
+                }
+            }
+            std::printf("[v2f.up] M=%d uniq=%d h1=%d h2=%d h3=%d h4+=%d dedup=%.4f rot=%.4f verify=%.4f ms\n",
+                        M, uniq, hist[1], hist[2], hist[3], hist[4], t[0], t[1], t[2]);
         }
         return;
     }
@@ -7705,16 +8281,43 @@ void up_impl(const Bf16* x, std::int32_t M, const Exl3Experts& ex, const Exl3Moe
 
 void down_impl(std::int32_t M, const Exl3Experts& ex, float* y_shared, const float* inj, float* X,
                const Exl3MoeWorkspace& ws, hipStream_t stream, const float* dn_part,
-               std::int32_t dn_slices, const __half* dn_svh) {
+               std::int32_t dn_slices, const __half* dn_svh,
+               const Exl3SharedVerifyArgs* shv = nullptr) {
     const bool strip = exl3_trellis_layout() == kExl3TrellisLayoutStrip;
     const std::int32_t layout = static_cast<std::int32_t>(exl3_trellis_layout());
     if (M >= 2 && verify_enabled()) {
+        static const bool vprof = std::getenv("QWR_MOE_V2F_PROFILE") != nullptr;
+        static hipEvent_t ev[5] = {};
+        if (vprof && ev[0] == nullptr) {
+            for (auto& e : ev) (void)hipEventCreate(&e);
+            hipFuncAttributes a{};
+            int occ = 0;
+            if (hipFuncGetAttributes(&a, (const void*)down_verify_wmma_kernel<2, true, true>) ==
+                hipSuccess)
+                std::printf("[v2f.dn.attr] regs=%d smem=%zu maxthr=%d\n", a.numRegs,
+                            a.sharedSizeBytes, a.maxThreadsPerBlock);
+            if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &occ, (const void*)down_verify_wmma_kernel<2, true, true>, kThreads, 0) ==
+                hipSuccess)
+                std::printf("[v2f.dn.occ] blocks/CU=%d\n", occ);
+        }
+        if (vprof) (void)hipEventRecord(ev[0], stream);
         const std::int32_t nslots = M * kTopK;
-        const dim3 rd_grid(static_cast<unsigned>(kInt / 128),
-                           static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
-        rot_down_kernel<<<rd_grid, kThreads, 0, stream>>>(ws.act, ex, ws.idx, ws.xr, nslots);
+        const bool use_dn_fold = g_v2f_rot_dn_ran && M == 4 && ws.xr_dn != nullptr;
+        g_v2f_rot_dn_ran = false;
+        if (!use_dn_fold) {
+            const dim3 rd_grid(static_cast<unsigned>(kInt / 128),
+                               static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
+            rot_down_kernel<<<rd_grid, kThreads, 0, stream>>>(ws.act, ex, ws.idx, ws.xr, nslots);
+        }
+        if (vprof) (void)hipEventRecord(ev[1], stream);
+        const std::uint16_t* dn_xr = use_dn_fold ? ws.xr_dn : nullptr;
         if (ex.gate.half_k) {
-            down_verify_launch<2, true>(ex, ws, nslots, layout, stream);
+            if (shv != nullptr && M == 4) {
+                down_verify_launch_shared<2, true>(ex, ws, nslots, layout, *shv, stream, dn_xr);
+            } else {
+                down_verify_launch<2, true>(ex, ws, nslots, layout, stream, dn_xr);
+            }
         } else {
             switch (ex.down.k_bits) {
             case 1: down_verify_launch<1, false>(ex, ws, nslots, layout, stream); break;
@@ -7723,17 +8326,33 @@ void down_impl(std::int32_t M, const Exl3Experts& ex, float* y_shared, const flo
             default: down_verify_launch<4, false>(ex, ws, nslots, layout, stream); break;
             }
         }
+        if (vprof) (void)hipEventRecord(ev[2], stream);
         const dim3 cgrid(kHid / 128, static_cast<unsigned>((M + kWarps - 1) / kWarps));
         if (dn_part != nullptr) {
-            combine_shared_kernel<<<cgrid, kThreads, 0, stream>>>(
-                ws.yrot, ws.wts, dn_part, dn_slices, dn_svh != nullptr ? dn_svh : ex.down.svh,
-                y_shared, ws.sh_gate, inj, X, kHid, M);
+            if (sup12_combine_64_enabled()) {
+                combine_shared_64_kernel<<<dim3(kHid / 128, static_cast<unsigned>(M)), 32, 0,
+                                           stream>>>(
+                    ws.yrot, ws.wts, dn_part, dn_slices,
+                    dn_svh != nullptr ? dn_svh : ex.down.svh, ws.sh_gate, inj, X, kHid, M);
+            } else {
+                combine_shared_kernel<<<cgrid, kThreads, 0, stream>>>(
+                    ws.yrot, ws.wts, dn_part, dn_slices,
+                    dn_svh != nullptr ? dn_svh : ex.down.svh, y_shared, ws.sh_gate, inj, X, kHid,
+                    M);
+            }
         } else {
             combine_kernel<<<cgrid, kThreads, 0, stream>>>(ws.yrot, ws.wts, y_shared, ws.sh_gate,
                                                            inj, X, kHid, M);
         }
         if (hipGetLastError() != hipSuccess) {
             throw std::runtime_error("v2f moe down: verify launch failed");
+        }
+        if (vprof) {
+            (void)hipEventRecord(ev[3], stream);
+            (void)hipStreamSynchronize(stream);
+            float t[3];
+            for (int i = 0; i < 3; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+            std::printf("[v2f.dn] M=%d rot=%.4f verify=%.4f combine=%.4f ms\n", M, t[0], t[1], t[2]);
         }
         return;
     }
@@ -7857,9 +8476,27 @@ void prefill_impl(const Bf16* x, std::int32_t T, const Exl3Experts& ex, const fl
 
 }  // namespace v2f
 
+bool exl3_moe_shared_verify_ok(const Exl3Experts& experts, const Exl3Weight& gate,
+                               const Exl3Weight& up, const Exl3Weight& down) {
+    auto shp = [](const Exl3Weight& w, std::int32_t n, std::int32_t k) {
+        return w.k == k && w.n == n && w.k_bits == 5 && w.mul1 && !w.half_k && w.trellis != nullptr &&
+               w.suh != nullptr && w.svh != nullptr;
+    };
+    return v2f::decode_enabled() && v2f::verify_enabled() && v2f::shape_ok_half(experts) &&
+           shp(gate, kInt, kHid) && shp(up, kInt, kHid) && shp(down, kHid, kInt);
+}
+
 // ----------------------------------------------------------------------------------------- decode
 void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
-                        const Exl3MoeWorkspace& ws, hipStream_t stream) {
+                        const Exl3MoeWorkspace& ws, hipStream_t stream,
+                        const Exl3SharedVerifyArgs* shared_verify) {
+    if (shared_verify != nullptr) {
+        require(M == 4 && exl3_moe_shared_verify_ok(ex, shared_verify->gate, shared_verify->up,
+                                                    shared_verify->down) &&
+                    shared_verify->act != nullptr && shared_verify->ws.part_gu != nullptr &&
+                    shared_verify->ws.part_down != nullptr && shared_verify->ws.ctr != nullptr,
+                "moe_up_decode: shared verify fusion preconditions");
+    }
     if (ex.gate.mul1 || ex.up.mul1 || ex.down.mul1 || ex.gate.half_k) {
         require(M >= 1 && M <= kMoeMaxTokens, "moe_up_decode: M must be 1..16");
         require(ws.max_tokens >= M, "moe_up_decode: workspace too small for M");
@@ -7869,9 +8506,10 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
         g_fuse_up_ran   = false;
         g_t1_bw_up_ran  = false;
         g_v2f_up_ran    = false;
+        g_v2f_rot_dn_ran = false;
         if (v2f::decode_enabled() && M >= 1 && M <= 8 && v2f::shape_ok(ex) &&
             v2f::decode_buffers_ok(ws)) {
-            v2f::up_impl(x, M, ex, ws, stream);
+            v2f::up_impl(x, M, ex, ws, stream, shared_verify);
             g_v2f_up_ran = true;
             return;
         }
@@ -8082,7 +8720,17 @@ void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& ex,
 void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, float* y_shared,
                                   const float* inj, float* X, const Exl3MoeWorkspace& ws,
                                   hipStream_t stream, const float* dn_part,
-                                  std::int32_t dn_slices, const __half* dn_svh) {
+                                  std::int32_t dn_slices, const __half* dn_svh,
+                                  const Exl3SharedVerifyArgs* shared_verify) {
+    if (shared_verify != nullptr) {
+        require(M == 4 && g_v2f_up_ran &&
+                    exl3_moe_shared_verify_ok(ex, shared_verify->gate, shared_verify->up,
+                                              shared_verify->down) &&
+                    shared_verify->act != nullptr && shared_verify->ws.part_down != nullptr &&
+                    dn_part == shared_verify->ws.part_down && dn_slices == 2 &&
+                    dn_svh == shared_verify->down.svh,
+                "moe_down_combine_decode: shared verify fusion preconditions");
+    }
     if (ex.gate.mul1 || ex.up.mul1 || ex.down.mul1 || ex.gate.half_k) {
         require(M >= 1 && M <= kMoeMaxTokens, "moe_down_combine_decode: M must be 1..16");
         require(ws.max_tokens >= M, "moe_down_combine_decode: workspace too small for M");
@@ -8098,9 +8746,12 @@ void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& ex, float* 
                         ws.uniq_mask != nullptr && ws.uniq_n != nullptr && inj != nullptr &&
                         X != nullptr,
                     "moe_down_combine_decode: fast v2 down buffer");
-            v2f::down_impl(M, ex, y_shared, inj, X, ws, stream, dn_part, dn_slices, dn_svh);
+            v2f::down_impl(M, ex, y_shared, inj, X, ws, stream, dn_part, dn_slices, dn_svh,
+                           shared_verify);
             return;
         }
+        require(shared_verify == nullptr,
+                "moe_down_combine_decode: shared verify fusion requires v2f up handoff");
         v2m::down_impl(M, ex, y_shared, inj, X, ws, stream, dn_part, dn_slices, dn_svh);
         return;
     }

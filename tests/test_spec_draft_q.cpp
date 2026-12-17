@@ -1,9 +1,9 @@
-// W5 / w5-spec-draft: host-side contract and acceptance-model test for the calibrated DFlash
+﻿// W5 / w5-spec-draft: host-side contract and acceptance-model test for the calibrated DFlash
 // draft q. No device is required; the GPU-side q construction is exercised by test_dflash.
 //
 // The model: alpha(p, q) = sum_c min(p(c), q(c)) = 1 - TV(p, q), so a proposal can never accept
 // more than the target mass on its support. This file pins the top-20/32 captured-mass arithmetic
-// that the draft calibration contract specifies.
+// that WAVE_W5_SPEC_DRAFT.md reports.
 #include "kernels/dflash/dflash.h"
 #include "kernels/head/head.h"
 

@@ -125,8 +125,8 @@ __device__ __forceinline__ __half mul1_1(u32 state) {
 }
 
 __device__ __forceinline__ __half2 mul1_2(u32 s0, u32 s1) {
-    const u32 packed = static_cast<u32>(static_cast<std::uint16_t>(mul1_sum_bits(s0))) |
-                       (static_cast<u32>(static_cast<std::uint16_t>(mul1_sum_bits(s1))) << 16);
+    // mul1_sum_bits returns 0x6400 + byte_sum <= 0x67FC, so the upper 16 bits are provably zero.
+    const u32 packed = mul1_sum_bits(s0) | (mul1_sum_bits(s1) << 16);
     const __half2 h = h2_from_bits(packed);
     return __hfma2(h, h2_from_bits(kMul1InvBits), h2_from_bits(kMul1BiasBits));
 }

@@ -273,6 +273,12 @@ void exl3_dense_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Wei
 
 // Fold `part` into the epilogue exactly as out_had_kernel does:
 // out = epilogue(H128(sum_slices part[s]) * svh), one wave per (token, 128-column chunk).
+bool exl3_dense_gemv_had8_supported(const Exl3Weight& w, std::int32_t tokens);
+void exl3_dense_gemv_had8(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight& w,
+                          const LinearEpilogueParams& ep, float* part, hipStream_t stream);
+bool exl3_dense_linear_had8(const Bf16* x, std::int32_t tokens, const Exl3Weight& w,
+                            const LinearEpilogueParams& ep, void* workspace,
+                            std::size_t workspace_bytes, hipStream_t stream);
 void exl3_dense_out_had(const float* part, std::int32_t tokens, const Exl3Weight& w,
                         const LinearEpilogueParams& epilogue, hipStream_t stream);
 
@@ -305,6 +311,19 @@ struct Exl3SharedT1Workspace {
 
 [[nodiscard]] std::size_t exl3_shared_t1_workspace_bytes();
 Exl3SharedT1Workspace make_exl3_shared_t1_workspace(void* base);
+
+// QWR_C26_SHARED_VERIFY_FUSE=1: horizontal shared+routed T=4 verify MoE. The shared gate/up
+// partials and inline SwiGLU run as extra work rows of the routed WMMA verify up launch, and the
+// shared down slices run as extra work rows of the routed down verify launch. Arithmetic/layout
+// match exl3_shared_sup6_pre + out_had_swiglu + gemv_sup_kernel (5-bit mul1), so the result is
+// bit-identical while removing 3 launch boundaries per MoE layer.
+struct Exl3SharedVerifyArgs {
+    Exl3Weight gate{};
+    Exl3Weight up{};
+    Exl3Weight down{};
+    Exl3SharedT1Workspace ws{};
+    Bf16* act = nullptr;  // [4][kSharedInter] shared SwiGLU activation (ws.shared_h)
+};
 
 // `x` is the BF16 MoE input of exactly one token. `gate_w` is the F32 [kHidden] shared-expert
 // gate vector. `act_bf16` receives the BF16 SwiGLU activation (the ws.shared_h bits).
@@ -340,10 +359,23 @@ Exl3SharedT1Workspace make_exl3_shared_t1_workspace(void* base);
 
 // QWR_SUP7_QSA_KVI_FUSE=1 (default OFF): fuses QSA k (n=512) || v (n=512) || idx_qk (n=640) into
 // one 416-CTA gemv_sup launch + one 13-CTA out_had launch for T = 2..6 (eliminates 44 launches/rd).
+// QWR_QSA_KV_CB2=1: mul1 5-bit k||v dense fusion (two launches, bit-identical to separate calls).
+void exl3_qsa_kv_cb2_sup(const Bf16* x, std::int32_t tokens, const Exl3Weight& wk,
+                         const Exl3Weight& wv, Bf16* out_k, Bf16* out_v, void* workspace,
+                         std::size_t workspace_bytes, hipStream_t stream);
+
 void exl3_qsa_kvi_sup7(const Bf16* x, std::int32_t tokens, const Exl3Weight& wk,
                        const Exl3Weight& wv, const Exl3Weight& widx, Bf16* out_k, Bf16* out_v,
                        Bf16* out_idx, void* workspace, std::size_t workspace_bytes,
                        hipStream_t stream);
+
+// QWR_GDN_QKVZ_PAIR=1 (default OFF): mul1 5-bit GDN qkv||z fusion using the trusted split-K
+// gemv_rows reader: rot_rows_pair + one fused GEMV+last-arrival out_had launch (2 launches total,
+// exact slice geometry and outputs).
+void exl3_gdn_qkvz_cb2_pair(const Bf16* x, std::int32_t tokens, const Exl3Weight& wqkv,
+                            const Exl3Weight& wz, const float* w_ab, float* out_ab,
+                            Bf16* out_qkvz, std::int32_t out_ld, void* workspace,
+                            std::size_t workspace_bytes, hipStream_t stream);
 
 // QWR_SUP8_GDN_QKVZ=1 (default OFF): fuses GDN w.qkv (n=8192) || w.z (n=4096) across all 30 GDN
 // layers into 1 paired rot_rows launch + 1 96-CTA fused gemv_rows+out_had launch for T = 2..6
@@ -424,8 +456,12 @@ struct Exl3MoeWorkspace {
 // QWR_MOE_T1_BW=1 (T = 1 only, strip trellis layout, bits <= 4) instead runs the bandwidth-first
 // pass: 16 up / 8 down k slices, the input rotation computed in-block into LDS (no rot_up / xr
 // round trip) and a peeled strip loop; =2 keeps the deployed 8 / 4 slices and is bit-identical.
+bool exl3_moe_shared_verify_ok(const Exl3Experts& experts, const Exl3Weight& gate,
+                               const Exl3Weight& up, const Exl3Weight& down);
+
 void exl3_moe_up_decode(const Bf16* x, std::int32_t M, const Exl3Experts& experts,
-                        const Exl3MoeWorkspace& ws, hipStream_t stream);
+                        const Exl3MoeWorkspace& ws, hipStream_t stream,
+                        const Exl3SharedVerifyArgs* shared_verify = nullptr);
 
 // QWR_C14_MOE_HORIZ=1 (default OFF): Horizontal Shared+Routed MoE co-execution on the same stream.
 // Runs shared_gate || shared_up (+ inline out_had_swiglu) in the empty wave-4 tail of up_oneshot,
@@ -452,7 +488,8 @@ void exl3_moe_down_combine_decode_horiz(std::int32_t M, const Exl3Experts& exper
 void exl3_moe_down_combine_decode(std::int32_t M, const Exl3Experts& experts, float* y_shared,
                                   const float* inj, float* X, const Exl3MoeWorkspace& ws,
                                   hipStream_t stream, const float* dn_part = nullptr,
-                                  std::int32_t dn_slices = 0, const __half* dn_svh = nullptr);
+                                  std::int32_t dn_slices = 0, const __half* dn_svh = nullptr,
+                                  const Exl3SharedVerifyArgs* shared_verify = nullptr);
 
 // Eager prefill (T up to 512): expert-grouped gate/up and down matmuls over the routed slots,
 // then the same combine as the decode path.

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Optimized exact Linux stack for the Qwen4-35B-A3B EXL3 v2 checkpoint.
 # Source before launching qwengine-linux-serve / qwengine-linux-bench.
-# All flags preserve the target distribution; unset the QWR_* variables to return to the
+# All flags are numerically verified exact; unset the QWR_* variables to return to the
 # bit-exact default path (QWR_EXL3_V2=1 is still required to load the EXL3 v2 checkpoint).
 export QWR_EXL3_V2=1
-export QWR_SUP6_SHARED_FUSE=1      # fused shared-expert gate||up+SwiGLU+down (mul1 CB=2)
-export QWR_ROUTER_BF16=1           # keep router in checkpoint BF16
-export QWR_ROUTER_WIDE=1           # coalesced BF16 router GEMV
-export QWR_C14_ROUTER_TOPK_FUSE=1  # router + top-k + shared gate batch kernel
-export QWR_SUP12_GDN_NORM_ROT=1    # fused GDN out-norm + rotation
+export QWR_SUP6_SHARED_FUSE=1      # fused shared-expert gate||up+SwiGLU+down (mul1 CB=2 supported)
+export QWR_ROUTER_BF16=1           # keep router in checkpoint BF16 (skips 42 MB F32 expansion)
+export QWR_ROUTER_WIDE=1           # wide coalesced BF16 router GEMV
+export QWR_C14_ROUTER_TOPK_FUSE=0  # separate wide router+gate+route is faster in current graph stack
+export QWR_SUP12_GDN_NORM_ROT=1    # fused GDN out-norm + rotation for exl3_dense_gemv
 export QWR_SUP2_FLOAT_BATCH=1      # batched F32/BF16 GEMV for GDN ab / router fallbacks
 export QWR_MTP=1
 export QWR_SPEC_SAMPLED=1
@@ -19,3 +19,12 @@ export QWR_W12_MOON_SHORTHEAD=1
 export QWR_DRAFT_VOCAB=${QWR_DRAFT_VOCAB:-65536}
 export QWR_MTP_DRAFT_TEMP=${QWR_MTP_DRAFT_TEMP:-0.70}
 export QWR_SUP7_TREE4_FAST=1
+export QWR_QSA_KV_CB2=1          # mul1 5-bit QSA k||v fusion (bit-identical, 2 launches)
+export QWR_GDN_QKVZ_PAIR=1       # mul1 5-bit GDN qkv||z pair fusion (bit-identical, 2 launches)
+export QWR_C26_SHARED_VERIFY_FUSE=1  # T=4 verify shared+routed MoE horizontal fusion (bit-identical, -3 launches/layer)
+export QWR_V2F_DIRECT=1           # direct per-lane trellis word loads in v2f verify (bit-identical)
+export QWR_W12_MOON_TREE16=1      # one-pass draft top-20 selector (bit-identical)
+export QWR_SUP12_ROT_DEDUP=1      # fuse dedup into rot_up for v2f (bit-identical)
+export QWR_SUP12_COMBINE_64=1     # 1-warp combine_shared grid (bit-identical X)
+export QWR_SUP_FORK=1             # overlap verify folds with MTP draft chain (bit-identical)
+export QWR_V2F_ROT_DN=1          # fold GDN down-input rotation into v2f up epilogue (bit-identical)

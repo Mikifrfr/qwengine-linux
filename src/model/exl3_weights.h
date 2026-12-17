@@ -1,14 +1,17 @@
 #pragma once
 
-// Device-resident EXL3 weights (legacy `mcg` v1 and EXL3 v2 `mul1` checkpoints).
+// Device-resident weights of `Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB` (EXL3, `mcg` codebook, 2.67 bpw).
 //
-// The checkpoint is a Hugging Face safetensors directory. Legacy v1 checkpoints use the `mcg`
-// codebook (2.67 bpw) and split `ngram_embedding` across shards 00001..00009 plus a 32 KB
-// `layer0_hc_norm.safetensors` sidecar. EXL3 v2 checkpoints (enabled with `QWR_EXL3_V2=1`) use
-// the `mul1` CB=2 codebook, half-rate trellises, dense f16 GR/PLE weights, and may carry the
-// PLE table as `ngram_embedding.safetensors` next to the checkpoint. On Linux the safetensors
-// files are loaded directly; the PLE table can also come from the legacy GGUF IQ4_NL engram.
-
+// The checkpoint is a Hugging Face safetensors set:
+//   * shards 00001..00008: BF16 `ngram_embedding` only (the 11.5 GB PLE table; never loaded here)
+//   * shard  00009: 14 `ngram_embedding` shards + `layers.0.attn_hyper_connection.hc_norm.weight`
+//   * shards 00010..00013: every non-ngram tensor (40 layers, 256 x 10,240x3 experts, lm_head,
+//     embed_tokens, PLE projections on layer 1, MTP, and the (unused) visual encoder)
+//
+// `tools/download_mia_exl3_16gb.py` fetches 00010..00013 and carves the single 32 KB shard-9 norm
+// into `layer0_hc_norm.safetensors`, so the PLE engram can be taken from the existing GGUF
+// `UD-IQ2_XXS-00002-of-00002.gguf` (`io::PleStore`) instead of downloaded as 56 GB of BF16.
+//
 // ---------------------------------------------------------------------------------------------
 // EXL3 weight layout (frozen field order; `kernels/exl3/exl3.h` declares the same six fields):
 //   trellis  uint16 [k/16][n/16][16*k_bits]   trellis indices, K-major (dim 0 is K)
