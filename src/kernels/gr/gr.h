@@ -98,6 +98,26 @@ bool gr_dense_f16_fused(const float* X, std::int32_t tokens, const float* hc_nor
                         hip_bfloat16* lo_bf16, float* inj_raw, float* inj_final,
                         hip_bfloat16* mix_out, std::int32_t out_ld, hipStream_t stream);
 
+// T=4 verify variant that appends router + shared-gate phases to the persistent grid after the
+// Mix phase (one extra grid barrier). Reproduces the exact lane-strided BF16->F32 accumulation
+// of gemv_float_wide_batch_kernel<BF16, 4> and gr_gate_f32, writing router_out [4][256] and
+// gate_out [4]; the caller then skips the separate router/gate launches in exl3_moe.
+bool gr_dense_f16_fused_router_gate(const float* X, std::int32_t tokens, const float* hc_norm,
+                                    const hip_bfloat16* inject, const void* down_f16,
+                                    const void* up_f16, float* Xn, hip_bfloat16* Xn_bf16,
+                                    float* lo, hip_bfloat16* lo_bf16, float* inj_raw,
+                                    float* inj_final, hip_bfloat16* mix_out, std::int32_t out_ld,
+                                    const hip_bfloat16* router_w, const float* shared_gate_w,
+                                    float* router_out, float* gate_out, hipStream_t stream);
+
+// Inject-free variant for the final mixer (256 down rows, no inject rows): runs the same norm +
+// down/silu + up/GrMix/BF16 sequence bit-identically to gr_norm + linear_f16 down + gr_split_exl3
+// + linear_f16 up + dflash_gr_mix + f32_to_bf16.
+bool gr_dense_f16_fused_mixer(const float* X, std::int32_t tokens, const float* hc_norm,
+                              const void* down_f16, const void* up_f16, float* Xn,
+                              hip_bfloat16* Xn_bf16, float* lo, hip_bfloat16* lo_bf16,
+                              hip_bfloat16* mix_out, std::int32_t out_ld, hipStream_t stream);
+
 // ------------------------------------------------------------- fused EXL3 GR read (decode, T <= 8)
 // These three kernels fold the GR-only work around the two EXL3 GEMVs. Each fused kernel performs
 // exactly the arithmetic of the launch pair(s) it replaces, in the same order and with the same

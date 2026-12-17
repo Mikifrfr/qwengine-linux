@@ -53,6 +53,15 @@ struct StepIo {
     std::uint64_t* phase_ticks     = nullptr;
 };
 
+// Optional T=4 verify fusion: the mlp GR read appends router + shared-expert gate to its persistent
+// grid, writing router_out [4][256] and gate_out [4] so exl3_moe skips those two launches.
+struct RouterGateFusionRequest {
+    const Bf16* router_w      = nullptr;
+    const float* shared_gate_w = nullptr;
+    float* router_out         = nullptr;
+    float* gate_out           = nullptr;
+};
+
 struct ForwardContext {
     const ModelWeights* weights    = nullptr;
     const Exl3Weights* exl3        = nullptr;  // when set, every projection uses the EXL3 kernels
@@ -146,12 +155,15 @@ private:
     void lm_head_topk(const Bf16* mix, std::int32_t rows, unsigned long long* tiles,
                       std::int32_t tiles_per_row, hipStream_t s);
     void exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t T, Bf16* mix_out,
-                      hipStream_t s);
+                      hipStream_t s,
+                      const RouterGateFusionRequest* router_gate_fuse = nullptr,
+                      bool* router_gate_fused = nullptr);
     void exl3_ple(const StepIo& io, hipStream_t s);
     void exl3_gdn(std::int32_t l, const StepIo& io, hipStream_t s);
     void exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, const StepIo& io,
                   hipStream_t s);
-    void exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipStream_t s);
+    void exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipStream_t s,
+                  bool router_gate_done = false);
     void exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool capture_dflash);
     void exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::int32_t rows,
                           Bf16* mix_out, hipStream_t s);

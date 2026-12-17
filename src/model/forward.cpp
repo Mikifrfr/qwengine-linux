@@ -285,6 +285,18 @@ void Forward::final_mixer_auto(const float* X, std::int32_t rows, Bf16* mix_out,
 void Forward::exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::int32_t rows,
                                Bf16* mix_out, hipStream_t s) {
     Workspace& ws = *ctx_.ws;
+    if (w.dense_f16) {
+        static const bool fused = [] {
+            const char* v = std::getenv("QWR_GR_FUSED");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        if (fused && rows >= 1 && rows <= 8 && std::getenv("QWR_DEBUG_GR_DUMP") == nullptr &&
+            k::gr_dense_f16_fused_mixer(X, rows, w.hc_norm.data, w.down_f16, w.up_f16, ws.Xn,
+                                         ws.Xn_bf16, ws.exl3_lo, ws.exl3_lo_bf16, mix_out,
+                                         dims::kHidden, s)) {
+            return;
+        }
+    }
     k::gr_norm(X, rows, w.hc_norm.data, ws.Xn, s, ws.Xn_bf16);
     if (w.dense_f16) {
         const k::QWeight wd{w.down_f16, k::GgmlType::F16, dims::kGrLowRank, dims::kStreamHidden,
@@ -326,8 +338,10 @@ void Forward::exl3_final_mixer(const Exl3MixerWeights& w, const float* X, std::i
 }
 
 void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t T, Bf16* mix_out,
-                           hipStream_t s) {
+                           hipStream_t s, const RouterGateFusionRequest* router_gate_fuse,
+                           bool* router_gate_fused) {
     Workspace& ws = *ctx_.ws;
+    if (router_gate_fused != nullptr) *router_gate_fused = false;
     static const bool prof = std::getenv("QWR_GR_PROFILE") != nullptr;
     static hipEvent_t ev[10] = {};
     if (prof && ev[0] == nullptr) {
@@ -346,10 +360,24 @@ void Forward::exl3_gr_read(const Exl3GrWeights& w, const float* X, std::int32_t 
                 const char* v = std::getenv("QWR_GR_FUSED");
                 return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
             }();
-            if (fused && k::gr_dense_f16_fused(
-                             X, T, w.hc_norm.data, reinterpret_cast<const Bf16*>(w.inject.data),
-                             w.down_f16, w.up_f16, ws.Xn, ws.Xn_bf16, ws.exl3_lo, ws.exl3_lo_bf16,
-                             ws.exl3_inject, ws.inj, mix_out, dims::kHidden, s)) {
+            bool dense_fused_ok = false;
+            if (fused && router_gate_fuse != nullptr && T == 4 &&
+                k::gr_dense_f16_fused_router_gate(
+                    X, T, w.hc_norm.data, reinterpret_cast<const Bf16*>(w.inject.data),
+                    w.down_f16, w.up_f16, ws.Xn, ws.Xn_bf16, ws.exl3_lo, ws.exl3_lo_bf16,
+                    ws.exl3_inject, ws.inj, mix_out, dims::kHidden, router_gate_fuse->router_w,
+                    router_gate_fuse->shared_gate_w, router_gate_fuse->router_out,
+                    router_gate_fuse->gate_out, s)) {
+                if (router_gate_fused != nullptr) *router_gate_fused = true;
+                dense_fused_ok = true;
+            } else if (fused && k::gr_dense_f16_fused(
+                                    X, T, w.hc_norm.data,
+                                    reinterpret_cast<const Bf16*>(w.inject.data), w.down_f16,
+                                    w.up_f16, ws.Xn, ws.Xn_bf16, ws.exl3_lo, ws.exl3_lo_bf16,
+                                    ws.exl3_inject, ws.inj, mix_out, dims::kHidden, s)) {
+                dense_fused_ok = true;
+            }
+            if (dense_fused_ok) {
                 mark(1);
                 if (prof) {
                     (void)hipStreamSynchronize(s);
@@ -1081,7 +1109,8 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     }
 }
 
-void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipStream_t s) {
+void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipStream_t s,
+                       bool router_gate_done) {
     Workspace& ws   = *ctx_.ws;
     const std::int32_t T = io.T;
     static const bool prof = std::getenv("QWR_MOE_DEC_PROFILE") != nullptr;
@@ -1123,7 +1152,11 @@ void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipS
     bool router_wide = false;
     bool gate_fused  = false;
     bool topk_fused  = false;
-    if (router_wide_enabled() && T == 1) {
+    if (router_gate_done) {
+        // Computed by gr_dense_f16_fused_router_gate in the preceding mlp_gr read.
+        router_wide = true;
+        gate_fused  = true;
+    } else if (router_wide_enabled() && T == 1) {
         router_wide = k::router_gemv_wide(router_w, ws.mix_bf16, ws.router, s);
     } else if (c14_router_topk_fuse && T >= 2 && T <= 6 && io.pass != Pass::Prefill) {
         topk_fused = k::router_gate_topk_batch(router_w, w.shared_gate.data, ws.mix_bf16, T,
@@ -1669,11 +1702,51 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
     ev_rec(3);
     auto m2 = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");
-    if (!skip_gr) exl3_gr_read(L.mlp_gr, ws.X, io.T, ws.mix_bf16, s);
+    bool router_gate_done = false;
+    if (!skip_gr) {
+        RouterGateFusionRequest rg{};
+        const RouterGateFusionRequest* rg_req = nullptr;
+        static const bool sup2_float_batch = [] {
+            const char* v = std::getenv("QWR_SUP2_FLOAT_BATCH");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        static const bool router_gate_fuse = [] {
+            const char* v = std::getenv("QWR_SUP7_ROUTER_GATE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool c14_router_topk_fuse = [] {
+            const char* v = std::getenv("QWR_C14_ROUTER_TOPK_FUSE");
+            if (v == nullptr || v[0] == '\0' || std::atoi(v) == 0) return false;
+            const char* eqk = std::getenv("QWR_MOE_EQ4_K");
+            const char* eqm = std::getenv("QWR_MOE_EQ4_MASS");
+            return (eqk == nullptr || eqk[0] == '\0') && (eqm == nullptr || eqm[0] == '\0');
+        }();
+        static const bool router_gr_fuse = [] {
+            const char* v = std::getenv("QWR_ROUTER_GR_FUSE");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        if (router_gr_fuse && !skip_moe && io.T == 4 && io.pass == Pass::Verify &&
+            L.mlp_gr.dense_f16 &&
+            L.moe.router_bf16.valid() && L.moe.shared_gate.data != nullptr &&
+            ws.router != nullptr && ws.shexp_gate != nullptr && sup2_float_batch &&
+            !router_gate_fuse && !c14_router_topk_fuse &&
+            L.moe.router_bf16.count >= dims::kExperts * dims::kHidden &&
+            (reinterpret_cast<std::uintptr_t>(L.moe.router_bf16.data) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(ws.mix_bf16) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(ws.router) & 15u) == 0) {
+            rg.router_w      = L.moe.router_bf16.data;
+            rg.shared_gate_w = L.moe.shared_gate.data;
+            rg.router_out    = ws.router;
+            rg.gate_out      = ws.shexp_gate;
+            rg_req           = &rg;
+        }
+        exl3_gr_read(L.mlp_gr, ws.X, io.T, ws.mix_bf16, s, rg_req,
+                     rg_req != nullptr ? &router_gate_done : nullptr);
+    }
     ev_rec(4);
     auto m2b = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");
-    if (!skip_moe) exl3_moe(L.moe, ws.X, io, s);
+    if (!skip_moe) exl3_moe(L.moe, ws.X, io, s, router_gate_done);
     ev_rec(5);
     auto m3 = now();
     if (ev_on && l + 1 == dims::kLayers) {
