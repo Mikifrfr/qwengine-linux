@@ -161,6 +161,9 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     speeds = [float(r["predicted_per_second"]) for r in rows if r.get("predicted_per_second")]
     toks = sum(int(r.get("predicted_n") or 0) for r in rows)
     ms = sum(float(r.get("predicted_ms") or 0.0) for r in rows)
+    # Match the server's per-request (predicted_n - 1) / predicted_ms decode
+    # convention by counting post-first-token decode intervals across chats.
+    decode_intervals = sum(max(int(r.get("predicted_n") or 0) - 1, 0) for r in rows)
     drafts = sum(int(r.get("draft_n") or 0) for r in rows)
     accepted = sum(int(r.get("draft_n_accepted") or 0) for r in rows)
     return {
@@ -168,6 +171,8 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "tokens": toks,
         "predicted_ms": ms,
         "weighted_tok_s": (toks * 1000.0 / ms) if ms > 0 else 0.0,
+        "decode_intervals": decode_intervals,
+        "weighted_decode_tok_s": (decode_intervals * 1000.0 / ms) if ms > 0 else 0.0,
         "median_tok_s": median(speeds) if speeds else 0.0,
         "mean_tok_s": mean(speeds) if speeds else 0.0,
         "stdev_tok_s": pstdev(speeds) if len(speeds) > 1 else 0.0,
@@ -231,8 +236,10 @@ def main() -> int:
             "runs": runs,
             "aggregate": {
                 "median_tok_s": median([r["weighted_tok_s"] for r in runs]) if runs else 0.0,
+                "median_decode_tok_s": median([r["weighted_decode_tok_s"] for r in runs]) if runs else 0.0,
                 "mean_tok_s": mean([r["weighted_tok_s"] for r in runs]) if runs else 0.0,
                 "stdev_tok_s": pstdev([r["weighted_tok_s"] for r in runs]) if len(runs) > 1 else 0.0,
+                "stdev_decode_tok_s": pstdev([r["weighted_decode_tok_s"] for r in runs]) if len(runs) > 1 else 0.0,
                 "min_tok_s": min([r["weighted_tok_s"] for r in runs]) if runs else 0.0,
                 "max_tok_s": max([r["weighted_tok_s"] for r in runs]) if runs else 0.0,
             },

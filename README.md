@@ -26,6 +26,8 @@ in `tools/linux_env.sh`; the plain bench and prefill rows use the default `QWR_E
 | Prefill, 64K context (`-p 65536 --ctx 69632`) | **1,667.5 t/s** |
 | Prefill, 256K context (`-p 262144 --ctx 266240`) | **1,195.2 t/s** |
 
+The existing five-chat median throughput counts all generated tokens, whereas the new `median_decode_tok_s` excludes each response's first token to match the server's post-first-token throughput.
+
 Benchmarks were serialized on one GPU. Throughput depends on context length, sampling, prompt
 predictability and driver state; the visible benchmark output is the authority for a given run.
 Long-context prefill still has headroom in the QSA indexer/attention path. Greedy reference output
