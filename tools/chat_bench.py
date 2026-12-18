@@ -8,8 +8,8 @@ identical prompts, seeds and sampling parameters.  Warmup requests are discarded
 
 Usage:
   tools/chat_bench.py --exl3 models/Qwen4-35B-A3B-EXL3-v2-16GB \
-      --runs 5 --warmup 1 --out /tmp/qwengine-chat.json -- \
-      --ctx 32768 --prefill-chunk 512 --spec mtp --log-level warning
+      --runs 5 --warmup 1 --out benchmarks/baseline_chat.json -- \
+      --ctx 32768 --prefill-chunk 512 --spec none
 
 Environment variables (such as QWR_EXL3_V2=1) are inherited by the server.
 """
@@ -20,8 +20,8 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import tempfile
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -219,12 +219,18 @@ def main() -> int:
     try:
         wait_health(base, proc, args.log)
         for _ in range(args.warmup):
-            # Warmup is discarded; slightly different seed than measured runs.
-            warm = run_suite(base, args.max_tokens or None, False)
+            # Use identical seeds; discard all warmup timings.
+            run_suite(base, args.max_tokens or None, False)
         runs = []
         for r in range(args.runs):
+            started = time.time()
             rows = run_suite(base, args.max_tokens or None, args.include_text)
             runs.append(summarize(rows))
+            run = runs[-1]
+            run.update(started_epoch=started, finished_epoch=time.time())
+            print(f"[moonshot] run {r+1}/{args.runs} {run['weighted_tok_s']:.2f} tok/s, "
+                  f"{run['weighted_decode_tok_s']:.2f} decode, "
+                  f"{run['draft_accepted']}/{run['draft_n']} accepted", file=sys.stderr, flush=True)
         out = {
             "label": args.label,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),

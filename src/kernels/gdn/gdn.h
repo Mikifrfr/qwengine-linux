@@ -208,7 +208,7 @@ void gdn_swap_slots(GdnStepControl* control, hipStream_t stream);
 // master gdn_fold path is untouched.
 void gdn_fold_tree4(float* state, const GdnRecords& rec, const std::int32_t* commit_count_dev,
                     const std::int32_t* branch_mode_dev, hipStream_t stream,
-                    std::int32_t width = 4);
+                    std::int32_t width = 4, std::int32_t ctas = 0);
 
 // Slot-explicit form of the same fold (multi-slot pools / ping-pong slots), same arithmetic.
 // `width` is the record width of the round (4 for the tree).

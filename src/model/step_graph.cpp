@@ -1,5 +1,6 @@
 ﻿#include "model/step_graph.h"
 
+#include "core/d18_stack.h"
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/gdn/gdn.h"
@@ -30,6 +31,12 @@ constexpr std::size_t kAlign = 256;
 constexpr std::size_t trace_bytes = (16 + 6 * dims::kLayers) * sizeof(std::uint64_t);
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
+// Conservative dense-QSA bound for a step: target positions plus the MTP draft/finish positions.
+bool qsa_step_dense(std::int32_t max_position, std::int32_t T) {
+    return d18_qsa_enabled() && max_position >= 0 &&
+           (max_position + 4 * T + 8 + 1) / dims::kIndexerBlock <= dims::kIndexerTopBlocks;
+}
+
 struct DevLayout {
     std::size_t in, out, scratch, dists, config, config_draft, counts, x_ar, stats, total;
 };
@@ -38,7 +45,10 @@ DevLayout dev_layout() {
     DevLayout l{};
     std::size_t off = 0;
     l.in      = off; off = align_up(off + sizeof(StepInDev));
-    l.out     = off; off = align_up(off + sizeof(StepOutDev));
+    l.out     = off; off += sizeof(StepOutDev);
+    // Keep the two draft-stat floats immediately after StepOutDev (same relative offset as the
+    // mapped host stats tail) so one copy publishes both when the mapped publish path is active.
+    l.stats   = off; off = align_up(off + 2 * sizeof(float));
     l.scratch = off; off = align_up(off + sizeof(StepScratch));
     l.dists   = off; off = align_up(off + sizeof(StepDraftDists));
     l.config  = off; off = align_up(off + sizeof(k::SamplingConfig));
@@ -47,7 +57,6 @@ DevLayout dev_layout() {
     l.config_draft = off; off = align_up(off + sizeof(k::SamplingConfig));
     l.counts  = off; off = align_up(off + sizeof(std::int32_t) * dims::kVocab);
     l.x_ar    = off; off = align_up(off + sizeof(float) * dims::kStreamHidden);
-    l.stats   = off; off = align_up(off + 2 * sizeof(float));
     l.total   = off;
     return l;
 }
@@ -56,6 +65,14 @@ constexpr int32_t kDraftPositionOffset = 2;
 bool env_flag(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && std::atoi(v) != 0;
+}
+
+// QWR_VA_RESIDENT=1 (default OFF): publish directly from the verified proposal buffer, fold the
+// mapped draft stats into the mapped output copy, and overlap the independent PLE setup with layer
+// 0 (forward.cpp). Every transformation preserves arithmetic and per-stream launch order.
+bool va_resident_enabled() {
+    static const bool on = env_flag("QWR_VA_RESIDENT");
+    return on;
 }
 }  // namespace
 
@@ -225,7 +242,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     // so the step body must never touch host memory. finish() copies the two floats after the
     // stream sync, outside the graph.
     draft_stats_dev_ = reinterpret_cast<float*>(b + l.stats);
-    stats_mapped_ = [] {
+    stats_mapped_ = va_resident_enabled() || [] {
         const char* v = std::getenv("QWR_W12_SUP1_STEPMAPPED");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
@@ -506,12 +523,15 @@ void StepRunner::warmup_graphs() {
             for (const std::int32_t T : widths) {
                 if (wide_head_ && T != 4) continue;
                 if (T > dims::kMaxGraphWidth || bank[std::size_t(T)]) continue;
+                for (std::int32_t j = 0; j < T; ++j) in_host_->positions[j] = 0;
                 DecodeGraphDefinition def;
                 def.capture(s, [&] { enqueue_step(T, s, draft_en); });
                 auto g = std::make_unique<DecodeGraphExecutable>();
                 g->instantiate(def);
                 g->upload(s);
                 bank[std::size_t(T)] = std::move(g);
+                graph_dense_[active_loop_mode_][std::size_t(m)][std::size_t(T)] =
+                    qsa_step_dense(0, T) ? 1 : 0;
             }
         }
         QWR_HIP_CHECK(hipStreamSynchronize(s));
@@ -544,6 +564,10 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     const bool chain6_prod = chain6_ && sampled_dflash_;
     const bool tree_prod  = tree4_prod || tree6_prod;
     const bool mtp_tree   = (tree4_prod && T == 4) || (tree6_prod && T == 6);
+    const bool inplace_props = va_resident_enabled();
+    // The verifier consumed dists_->bridge earlier in this step on the same stream, so the producer
+    // may overwrite it in place for the next round instead of staging in `next` and copying.
+    k::DraftDistribution* prop_dists = inplace_props ? dists_->bridge : dists_->next;
     // QWR_W20_CHAIN4/6: the linear chains reuse the tree-style MTP transition/select row path
     // (branch_mode stays 0, so it selects the accepted row of the linear chain), while the MTP
     // layer KV prep and the target verify both stay on the plain linear path (no tree flag).
@@ -557,9 +581,14 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
     // the previous MTP hidden (staged in x_ar_) + the previous draft token's embedding and
     // appends its KV/indexer row at ar_positions[i-1]. Verification then runs T = k+1.
     const std::int32_t offered = mtp_k_;
+    std::int32_t host_max_pos = 0;
+    for (std::int32_t j = 0; j < T; ++j)
+        host_max_pos = std::max(host_max_pos, in_host_->positions[j]);
+    const std::int32_t mtp_pos_bound = std::max<std::int32_t>(0, host_max_pos + 4 * T + 8);
     StepIo bio;
     bio.T         = T;
     bio.tokens    = scratch_->alignment_ids;
+    bio.last_position = mtp_pos_bound;
     // In tree4 mode, pass the real tree positions [p0, p0+1, p0+2, p0+1] so row 3 gets RoPE(p0+1),
     // stages its K/V into kMtpCache's k_tree/v_tree, and commits into p0+1 iff Branch B wins.
     bio.positions = in_dev_->positions;
@@ -570,7 +599,7 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         fwd.mtp_final_mixer(m, ws.X_mtp, 1, ws.mix_bf16, s);
         // The first chained layer reads the MTP hidden, so stage it in x_ar_ (X_mtp is the next
         // layer's output and may not alias x_src). The draft kernels perform that copy.
-        draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], s,
+        draft_and_advance(&scratch_->bridge_pos, 0, &prop_dists[0], s,
                           offered > 1 ? ws.X_mtp : nullptr, offered > 1 ? x_ar_ : nullptr);
     } else {
         // Verify round: append the MTP layer's KV/indexer state for the candidate batch, move the
@@ -586,17 +615,22 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
                                 &in_dev_->positions[0], &scratch_->branch_mode, s,
                                 stage ? cache.ring : nullptr, stage ? cache.block_keys : nullptr);
         }
+        // Dense QSA skips q_idx preparation and never runs indexer_score_topk on this draft row;
+        // skip the unused q_idx row copy with the same conservative regime/position bound.
+        const bool dense_mtp = T <= dims::kMaxStepTokens && qsa_step_dense(host_max_pos, T);
         step_select_mtp_qsa(ws.q, ws.q_stage, dims::kQsaQProjRows, ws.q_idx, ws.inj, ws.X_mtp,
-                            out_dev_, x_ar_, s, mtp_tree_state, scratch_, T == 6 ? 4 : 3);
+                            out_dev_, x_ar_, s, mtp_tree_state, scratch_, T == 6 ? 4 : 3,
+                            !dense_mtp);
         StepIo single;
         single.T         = 1;
         single.positions = &scratch_->bridge_pos;
+        single.last_position = mtp_pos_bound;
         if (ticks_.p) single.phase_ticks = static_cast<std::uint64_t*>(ticks_.p) + 11;
         single.pass      = Pass::Decode;
         fwd.mtp_layer_finish_single(m, x_ar_, single, s);
         fwd.mtp_final_mixer(m, x_ar_, 1, ws.mix_bf16, s);
         tick(6, s);
-        draft_and_advance(&scratch_->bridge_pos, 0, &dists_->next[0], s);
+        draft_and_advance(&scratch_->bridge_pos, 0, &prop_dists[0], s);
         tick(7, s);
     }
     // TREE4 chains 2 slots (0, 1) + 1 sibling; TREE6 chains 3 slots (0, 1, 2) + 2 siblings.
@@ -613,11 +647,12 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         next.T         = 1;
         next.tokens    = &scratch_->ar_token[slot - 1];
         next.positions = &scratch_->ar_positions[slot - 1];
+        next.last_position = mtp_pos_bound;
         next.pass      = Pass::Decode;
         fwd.mtp_layer(m, x_ar_, next, s);
         fwd.mtp_final_mixer(m, ws.X_mtp, 1, ws.mix_bf16, s);
         if (slot == 1) tick(8, s);
-        draft_and_advance(&scratch_->ar_positions[slot - 1], slot, &dists_->next[slot], s,
+        draft_and_advance(&scratch_->ar_positions[slot - 1], slot, &prop_dists[slot], s,
                           ws.X_mtp, x_ar_);
         if (slot == 1) tick(9, s);
     }
@@ -629,34 +664,34 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         // full chain; no MTP-layer KV rows are written for tail slots (the next verify round
         // overwrites its p0..p0+5 MTP rows before any read).
         const std::int32_t qslot = chained - 1;
-        step_chain6_tail_sample(&dists_->next[qslot], &scratch_->ar_positions[qslot],
+        step_chain6_tail_sample(&prop_dists[qslot], &scratch_->ar_positions[qslot],
                                 offered - chained, config_dev_,
                                 &out_dev_->mtp_drafts[chained], &scratch_->ar_token[chained],
-                                &dists_->next[chained], s);
+                                &prop_dists[chained], s);
     }
     if (tree6_prod && offered >= 5) {
-        step_tree6_siblings_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
+        step_tree6_siblings_sample(&prop_dists[0], &out_dev_->mtp_drafts[0],
                                    &scratch_->bridge_pos, config_dev_, &out_dev_->mtp_drafts[3],
                                    &out_dev_->mtp_drafts[4], s);
-        QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[3], &dists_->next[0],
+        QWR_HIP_CHECK(hipMemcpyAsync(&prop_dists[3], &prop_dists[0],
                                      sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
-        QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[4], &dists_->next[0],
+        QWR_HIP_CHECK(hipMemcpyAsync(&prop_dists[4], &prop_dists[0],
                                      sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
     } else if (tree4_prod && offered >= 3) {
         if (wildcard_) {
             // QWR_W18_WILDCARD: draw the sibling from the flattened leftover tail q_s and export
             // that exact proposal in dists_->next[2] so the bridge carries q_s to the verifier.
             step_w18_leftover_sibling_sample(
-                &dists_->next[0], &out_dev_->mtp_drafts[0], &scratch_->bridge_pos, config_dev_,
-                &out_dev_->mtp_drafts[2], &dists_->next[2], s);
+                &prop_dists[0], &out_dev_->mtp_drafts[0], &scratch_->bridge_pos, config_dev_,
+                &out_dev_->mtp_drafts[2], &prop_dists[2], s);
         } else {
-            step_tree4_sibling_sample(&dists_->next[0], &out_dev_->mtp_drafts[0],
+            step_tree4_sibling_sample(&prop_dists[0], &out_dev_->mtp_drafts[0],
                                       &scratch_->bridge_pos, config_dev_,
                                       &out_dev_->mtp_drafts[2], s);
             // Slot 2's draft was drawn from the slot-0 distribution (its sibling exclusion is
             // folded in by the verifier), so the exported q snapshot carries q0 there too. Keeps
             // the bridge self-consistent for the telemetry and for any narrower chain fallback.
-            QWR_HIP_CHECK(hipMemcpyAsync(&dists_->next[2], &dists_->next[0],
+            QWR_HIP_CHECK(hipMemcpyAsync(&prop_dists[2], &prop_dists[0],
                                          sizeof(k::DraftDistribution), hipMemcpyDeviceToDevice, s));
         }
     }
@@ -664,10 +699,12 @@ void StepRunner::enqueue_mtp(std::int32_t T, const float* x_src, hipStream_t s,
         // The verifier consumes this q snapshot on the next call: draft_kind couples the drafts
         // to it, and the exact accept/residual walk needs the distribution they were drawn from.
         // The policy signal is accumulated in the device arena so the captured step never writes
-        // host memory; finish() copies it after the stream sync.
-        step_draft_confidence(dists_->next, offered, draft_stats_dev_, draft_stats_dev_ + 1, s);
-        QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, dists_->next, sizeof(dists_->bridge),
-                                     hipMemcpyDeviceToDevice, s));
+        // host memory; finish() reads it after the stream sync.
+        step_draft_confidence(prop_dists, offered, draft_stats_dev_, draft_stats_dev_ + 1, s);
+        if (!inplace_props) {
+            QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, prop_dists, sizeof(dists_->bridge),
+                                         hipMemcpyDeviceToDevice, s));
+        }
     }
 }
 
@@ -866,6 +903,10 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
     io.tokens          = in_dev_->tokens;
     io.positions       = in_dev_->positions;
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
+    std::int32_t host_max_pos = 0;
+    for (std::int32_t j = 0; j < T; ++j)
+        host_max_pos = std::max(host_max_pos, in_host_->positions[j]);
+    io.last_position   = host_max_pos + 4 * T + 8;
     io.ple_history_dev = in_dev_->ple_history;
     if (ticks_.p) io.phase_ticks = static_cast<std::uint64_t*>(ticks_.p) + 16;
     fwd.embed(io, s);
@@ -1004,7 +1045,8 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
             // columns [0, 3] (branch 1, d0_b at p0+1). The branch marker is on the device, so the
             // same captured launches replay for either branch.
             k::gdn_fold_tree4(st.gdn_pool().recurrent, st.gdn_records(),
-                              &st.gdn_control()->commit, &scratch_->branch_mode, fbs, T);
+                              &st.gdn_control()->commit, &scratch_->branch_mode, fbs, T,
+                              fold_bg ? bg_fold_ctas_ : 0);
             for (std::int32_t c = 0; c < kQsaCaches; ++c) {
                 // Commits the staged KV row into p0+1 on branch B (no-op on branch A).
                 const bool stage = tree4_step && k::indexer_tree4_enabled();
@@ -1028,17 +1070,24 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         if (draft) {
             const k::SamplingConfig* df_cfg =
                 (draft_temp_ != 1.0f || draft_topk_ != 20) ? draft_config_dev_ : config_dev_;
+            const bool inplace_props = va_resident_enabled();
+            k::DraftDistribution* prop_dists =
+                inplace_props ? dists_->bridge : dists_->next;
             fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->positions[0],
                                    &out_dev_->licensed_count, &in_dev_->seq, df_cfg,
-                                   out_dev_->mtp_drafts, dists_->next, s, sampled_dflash_);
+                                   out_dev_->mtp_drafts, prop_dists, s, sampled_dflash_);
             if (sampled_dflash_) {
                 // Draft-side policy signal (q of the first new slot) and the q snapshot the next
-                // step's verify consumes. `next` is overwritten by every draft block, so `bridge`
-                // is the only stable source for the incoming drafts' q at verify time.
-                step_draft_confidence(dists_->next, dflash_slots_, draft_stats_dev_,
+                // step's verify consumes. In the default path `next` is overwritten by every draft
+                // block, so `bridge` is copied as the stable source; the in-place path lets the
+                // verifier consume `bridge` first on this stream and the block refill it directly.
+                step_draft_confidence(prop_dists, dflash_slots_, draft_stats_dev_,
                                       draft_stats_dev_ + 1, s);
-                QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, dists_->next, sizeof(dists_->bridge),
-                                             hipMemcpyDeviceToDevice, s));
+                if (!inplace_props) {
+                    QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, prop_dists,
+                                                 sizeof(dists_->bridge), hipMemcpyDeviceToDevice,
+                                                 s));
+                }
             }
         }
     } else if (draft && mtp_) {
@@ -1059,9 +1108,14 @@ void StepRunner::enqueue_step(std::int32_t T, hipStream_t s, bool draft) {
         tick(10, s);
         step_copy(trace_.device_ptr(), ticks_.p, trace_bytes, s);
     }
-    step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
-    if (draft && sampled_dflash_ && draft_stats_mapped_ != nullptr) {
-        step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
+    const bool publish_stats = draft && sampled_dflash_ && draft_stats_mapped_ != nullptr;
+    if (publish_stats && va_resident_enabled()) {
+        // The device stats sit directly after StepOutDev and the mapped stats directly after
+        // out_mapped_, so one 288-byte copy publishes both outputs.
+        step_copy(out_mapped_, out_dev_, sizeof(StepOutDev) + 16, s);
+    } else {
+        step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
+        if (publish_stats) step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
     }
     if (spin_sync_ && done_seq_mapped_ != nullptr) {
         step_signal_done(done_seq_mapped_, in_dev_, s);
@@ -1153,18 +1207,25 @@ StepResult StepRunner::first_token(std::int32_t length) {
         rt_.sync_dflash_supplement(s);
         const k::SamplingConfig* df_cfg =
             (draft_temp_ != 1.0f || draft_topk_ != 20) ? draft_config_dev_ : config_dev_;
+        const bool inplace_props = va_resident_enabled();
+        k::DraftDistribution* prop_dists = inplace_props ? dists_->bridge : dists_->next;
         fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->length, nullptr, &in_dev_->seq,
-                               df_cfg, out_dev_->mtp_drafts, dists_->next, s, sampled_dflash_);
+                               df_cfg, out_dev_->mtp_drafts, prop_dists, s, sampled_dflash_);
         if (sampled_dflash_) {
-            step_draft_confidence(dists_->next, dflash_slots_, draft_stats_dev_,
+            step_draft_confidence(prop_dists, dflash_slots_, draft_stats_dev_,
                                   draft_stats_dev_ + 1, s);
-            QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, dists_->next, sizeof(dists_->bridge),
-                                         hipMemcpyDeviceToDevice, s));
+            if (!inplace_props) {
+                QWR_HIP_CHECK(hipMemcpyAsync(dists_->bridge, prop_dists,
+                                             sizeof(dists_->bridge), hipMemcpyDeviceToDevice, s));
+            }
         }
     }
-    step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
-    if (draft && sampled_dflash_ && draft_stats_mapped_ != nullptr) {
-        step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
+    const bool publish_stats = draft && sampled_dflash_ && draft_stats_mapped_ != nullptr;
+    if (publish_stats && va_resident_enabled()) {
+        step_copy(out_mapped_, out_dev_, sizeof(StepOutDev) + 16, s);
+    } else {
+        step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
+        if (publish_stats) step_copy(draft_stats_mapped_, draft_stats_dev_, 16, s);
     }
     QWR_HIP_CHECK(hipStreamSynchronize(s));
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1282,9 +1343,11 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     }
     // Tree layout: slot 3 (d0_b) shares slot 1's absolute position p0+1 (it is verified against the
     // history of p0+1, staged in the KV cache's extra row).
+    std::int32_t host_max_pos = 0;
     for (std::int32_t j = 0; j < T; ++j) {
         in_host_->positions[j] =
             (tree6_round && j >= 4) ? p0 + 1 : ((tree4_round && j == 3) ? p0 + 1 : p0 + j);
+        host_max_pos = std::max(host_max_pos, in_host_->positions[j]);
     }
     in_host_->k              = k;
     in_host_->length         = p0;
@@ -1298,12 +1361,17 @@ StepResult StepRunner::step(std::int32_t anchor, std::span<const std::int32_t> d
     const int bank = wide_head_ ? 3 : static_cast<int>(step_graph_mode(raw_greedy_, sampled_dflash_));
     auto& graph_slot =
         graphs_[active_loop_mode_][std::size_t(bank)][std::size_t(T)];
-    if (graph && !graph_slot) {
+    auto& graph_dense =
+        graph_dense_[active_loop_mode_][std::size_t(bank)][std::size_t(T)];
+    const std::uint8_t dense_step = qsa_step_dense(host_max_pos, T) ? 1 : 0;
+    if (graph && (!graph_slot || graph_dense != dense_step)) {
+        graph_slot.reset();
         DecodeGraphDefinition def;
         def.capture(s, [&] { enqueue_step(T, s, draft); });
         graph_slot = std::make_unique<DecodeGraphExecutable>();
         graph_slot->instantiate(def);
         graph_slot->upload(s);
+        graph_dense = dense_step;
         QWR_HIP_CHECK(hipStreamSynchronize(s));
     }
     const auto t0 = std::chrono::steady_clock::now();

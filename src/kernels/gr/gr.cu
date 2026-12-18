@@ -1751,7 +1751,21 @@ __device__ __forceinline__ void gr_fused_grid_barrier() {
     __threadfence();
 }
 
-template <int Tokens, bool SkipInject = false, bool RouterFuse = false>
+// QWR_D18_GR (default ON, `QWR_D18_GR=0` selects the previous kernel body): structural exact
+// decode cleanups in the dense-f16 GR read — paired down rows share activation decodes and halve
+// the split-8 barriers, and the token epilogues run one token per lane instead of serially on
+// lane 0. The optimized instantiations are restricted to Tokens == 4 and a 128-block grid; every
+// other width/grid keeps the historical kernel body. All per-value FMA chains and reduction trees
+// are unchanged, so outputs are bit-identical.
+bool d18_gr_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWR_D18_GR");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+template <int Tokens, bool SkipInject = false, bool RouterFuse = false, bool D18 = true>
 __global__ __launch_bounds__(256) void gr_dense_f16_fused_kernel(
     const float* __restrict__ X, const float* __restrict__ hc_norm,
     const hip_bfloat16* __restrict__ inject, const __half* __restrict__ down_w,
@@ -1770,6 +1784,9 @@ __global__ __launch_bounds__(256) void gr_dense_f16_fused_kernel(
     constexpr int kStreams = 4;
     constexpr int kLowRank = 256;
     constexpr int kInjRows = 4;
+    // Keep the exact original shared arrays/sizes; the D18 path is limited to Tokens == 4 and
+    // grid = 128, so its paired second row reuses s_red as the second 8 x 4 split partial bank
+    // after the phase-1 norm scratch is dead.
     __shared__ float s_red[32];
     __shared__ float s_dsum[8][Tokens];
     constexpr int kInjChunk = 1024;
@@ -1808,7 +1825,9 @@ __global__ __launch_bounds__(256) void gr_dense_f16_fused_kernel(
         float ss = 0.0f;
 #pragma unroll
         for (int w = 0; w < 32; ++w) ss += s_red[w];
-        __syncthreads();
+        if constexpr (!D18) {
+            __syncthreads();
+        }
         const float r = rsqrtf(ss * (1.0f / static_cast<float>(kHid)) + dims::kRmsEps);
         float* xnd = Xn + static_cast<std::size_t>(t) * kWidth + s * kHid;
         hip_bfloat16* xnb = Xn_bf16 + static_cast<std::size_t>(t) * kWidth + s * kHid;
@@ -1823,13 +1842,114 @@ __global__ __launch_bounds__(256) void gr_dense_f16_fused_kernel(
             xnb[d0]             = hip_bfloat16(n0);
             xnb[d0 + 1]         = hip_bfloat16(n1);
         }
-        __syncthreads();
+        if constexpr (!D18) {
+            __syncthreads();
+        }
     }
 
     gr_fused_grid_barrier();
 
     // ---- phase 2b: 256 down rows, split=8 warp slices, exact gemv_f16_vec arithmetic ----
-    {
+    if constexpr (D18) {
+        // D18 is instantiated only for Tokens == 4 and launched only with grid = 128, so each
+        // block owns exactly two of the 256 down rows: row = block and row1 = block + 128.
+        static_assert(Tokens == 4, "D18 GR path is T=4 only");
+        constexpr int kSplit = 8;
+        constexpr int kSeg   = ((kWidth + kSplit * 256 - 1) / (kSplit * 256)) * 256;
+        const int slice      = warp;
+        const int start      = slice * kSeg;
+        const int end        = min(kWidth, start + kSeg);
+        const int row        = block;
+        const int row1       = block + nblocks;
+        const __half* wrow0  = down_w + static_cast<std::size_t>(row) * kWidth;
+        const __half* wrow1  = down_w + static_cast<std::size_t>(row1) * kWidth;
+        float partial0[Tokens], partial1[Tokens];
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            partial0[t] = 0.0f;
+            partial1[t] = 0.0f;
+        }
+        auto dot8p = [&](int idx) {
+            const uint4 wv0 = *reinterpret_cast<const uint4*>(wrow0 + idx);
+            const uint4 wv1 = *reinterpret_cast<const uint4*>(wrow1 + idx);
+            const std::uint32_t ww0[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
+            const std::uint32_t ww1[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
+            float wf0[8], wf1[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&ww0[j]));
+                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&ww1[j]));
+                wf0[2 * j]      = f0.x;
+                wf0[2 * j + 1]  = f0.y;
+                wf1[2 * j]      = f1.x;
+                wf1[2 * j + 1]  = f1.y;
+            }
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(
+                    Xn_bf16 + static_cast<std::size_t>(t) * kWidth + idx);
+                const std::uint32_t xx[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = bf16x2_bits_to_float2(xx[j]);
+                    partial0[t]    = fmaf(wf0[2 * j], f.x, partial0[t]);
+                    partial0[t]    = fmaf(wf0[2 * j + 1], f.y, partial0[t]);
+                    partial1[t]    = fmaf(wf1[2 * j], f.x, partial1[t]);
+                    partial1[t]    = fmaf(wf1[2 * j + 1], f.y, partial1[t]);
+                }
+            }
+        };
+        int i = start + lane * 8;
+        for (; i + 264 <= end; i += 512) {
+            dot8p(i);
+            dot8p(i + 256);
+        }
+        for (; i + 8 <= end; i += 256) dot8p(i);
+        for (; i < end; i += 8) {
+            const int cnt = min(8, end - i);
+            float wf0[8], wf1[8];
+            for (int j = 0; j < cnt; ++j) {
+                wf0[j] = __half2float(wrow0[i + j]);
+                wf1[j] = __half2float(wrow1[i + j]);
+            }
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const hip_bfloat16* xt = Xn_bf16 + static_cast<std::size_t>(t) * kWidth;
+                for (int j = 0; j < cnt; ++j) {
+                    const float x = bf16_to_float_d(xt[i + j]);
+                    partial0[t]   = fmaf(wf0[j], x, partial0[t]);
+                    partial1[t]   = fmaf(wf1[j], x, partial1[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const float t0 = hip::warp_sum(partial0[t]);
+            if (lane == 0) s_dsum[slice][t] = t0;
+            const float t1 = hip::warp_sum(partial1[t]);
+            if (lane == 0) s_red[slice * Tokens + t] = t1;
+        }
+        __syncthreads();
+        if (warp == 0 && lane < Tokens) {
+            const int t = lane;
+            float v0 = s_dsum[0][t];
+#pragma unroll
+            for (int sl = 1; sl < kSplit; ++sl) v0 += s_dsum[sl][t];
+            const float vv0 = v0 * 0.25f;
+            const float y0  = vv0 / (1.0f + __expf(-vv0));
+            const std::int64_t at0 = static_cast<std::int64_t>(t) * kLowRank + row;
+            lo[at0]                = y0;
+            lo_bf16[at0]           = hip_bfloat16(y0);
+            float v1 = s_red[t];
+#pragma unroll
+            for (int sl = 1; sl < kSplit; ++sl) v1 += s_red[sl * Tokens + t];
+            const float vv1 = v1 * 0.25f;
+            const float y1  = vv1 / (1.0f + __expf(-vv1));
+            const std::int64_t at1 = static_cast<std::int64_t>(t) * kLowRank + row1;
+            lo[at1]                = y1;
+            lo_bf16[at1]           = hip_bfloat16(y1);
+        }
+    } else {
         constexpr int kSplit = 8;
         constexpr int kSeg   = ((kWidth + kSplit * 256 - 1) / (kSplit * 256)) * 256;
         for (int row = block; row < kLowRank; row += nblocks) {
@@ -1983,42 +2103,95 @@ __global__ __launch_bounds__(256) void gr_dense_f16_fused_kernel(
             xf[t][2 * j + 1] = f.y;
         }
     }
-    for (int d = wblock * kWarps + warp; d < kHid; d += wblocks * kWarps) {
-        float wf[kStreams][8];
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            const __half* wrow = up_w + static_cast<std::int64_t>(s * kHid + d) * kK + k0;
-            const uint4 wv = *reinterpret_cast<const uint4*>(wrow);
-            const std::uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&ww[j]));
-                wf[s][2 * j] = f.x;
-                wf[s][2 * j + 1] = f.y;
-            }
-        }
-        float gate[Tokens][kStreams];
-#pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
+    if constexpr (D18) {
+        // Interleave the warp ids across blocks so the extra third up-dimension of the first
+        // (2048 % (wblocks * 8)) warps lands one per block instead of all eight warps of the
+        // first few blocks. Each dim's arithmetic is lane-local and warp-id independent.
+        const int up_gid = warp * wblocks + wblock;
+        for (int d = up_gid; d < kHid; d += wblocks * kWarps) {
+            float wf[kStreams][8];
 #pragma unroll
             for (int s = 0; s < kStreams; ++s) {
-                float acc = 0.0f;
+                const __half* wrow =
+                    up_w + static_cast<std::int64_t>(s * kHid + d) * kK + k0;
+                const uint4 wv = *reinterpret_cast<const uint4*>(wrow);
+                const std::uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc = fmaf(wf[s][j], xf[t][j], acc);
-                gate[t][s] = hip::warp_sum(acc);
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f =
+                        __half22float2(*reinterpret_cast<const __half2*>(&ww[j]));
+                    wf[s][2 * j]     = f.x;
+                    wf[s][2 * j + 1] = f.y;
+                }
+            }
+            // Each lane keeps the gate of the token it will write in the epilogue: the xor
+            // butterfly leaves the same warp sum in every lane, so lane t selecting token t
+            // is bit-identical and lets all Tokens epilogues run in one warp pass.
+            float gsel[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const bool take = (lane == t);
+#pragma unroll
+                for (int s = 0; s < kStreams; ++s) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc = fmaf(wf[s][j], xf[t][j], acc);
+                    const float gw = hip::warp_sum(acc);
+                    gsel[s]        = take ? gw : gsel[s];
+                }
+            }
+            if (lane < Tokens) {
+                const int t = lane;
+                float m     = 0.0f;
+#pragma unroll
+                for (int s = 0; s < kStreams; ++s) {
+                    m += (1.0f / (1.0f + __expf(-gsel[s]))) *
+                         Xn[static_cast<std::int64_t>(t) * kWidth + s * kHid + d];
+                }
+                mix_out[static_cast<std::int64_t>(t) * ld + d] =
+                    bf16_from_float(0.25f * m);
             }
         }
-        if (lane != 0) continue;
-#pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            float m = 0.0f;
+    } else {
+        for (int d = wblock * kWarps + warp; d < kHid; d += wblocks * kWarps) {
+            float wf[kStreams][8];
 #pragma unroll
             for (int s = 0; s < kStreams; ++s) {
-                m += (1.0f / (1.0f + __expf(-gate[t][s]))) *
-                     Xn[static_cast<std::int64_t>(t) * kWidth + s * kHid + d];
+                const __half* wrow =
+                    up_w + static_cast<std::int64_t>(s * kHid + d) * kK + k0;
+                const uint4 wv = *reinterpret_cast<const uint4*>(wrow);
+                const std::uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f =
+                        __half22float2(*reinterpret_cast<const __half2*>(&ww[j]));
+                    wf[s][2 * j]     = f.x;
+                    wf[s][2 * j + 1] = f.y;
+                }
             }
-            mix_out[static_cast<std::int64_t>(t) * ld + d] =
-                bf16_from_float(0.25f * m);
+            float gate[Tokens][kStreams];
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+#pragma unroll
+                for (int s = 0; s < kStreams; ++s) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc = fmaf(wf[s][j], xf[t][j], acc);
+                    gate[t][s] = hip::warp_sum(acc);
+                }
+            }
+            if (lane != 0) continue;
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                float m = 0.0f;
+#pragma unroll
+                for (int s = 0; s < kStreams; ++s) {
+                    m += (1.0f / (1.0f + __expf(-gate[t][s]))) *
+                         Xn[static_cast<std::int64_t>(t) * kWidth + s * kHid + d];
+                }
+                mix_out[static_cast<std::int64_t>(t) * ld + d] =
+                    bf16_from_float(0.25f * m);
+            }
         }
     }
     }
@@ -2090,7 +2263,29 @@ __global__ __launch_bounds__(256) void gr_dense_f16_fused_kernel(
     }
 }
 
-template <int Tokens, bool SkipInject = false, bool RouterFuse = false>
+template <int Tokens, bool SkipInject, bool RouterFuse, bool D18>
+int gr_dense_f16_fused_grid() {
+    static const int blocks = [] {
+        int dev   = 0;
+        int cus   = 0;
+        int occ   = 0;
+        if (hipGetDevice(&dev) != hipSuccess) return 0;
+        if (hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess)
+            return 0;
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &occ, (const void*)gr_dense_f16_fused_kernel<Tokens, SkipInject, RouterFuse, D18>,
+                256, 0) != hipSuccess ||
+            occ <= 0) {
+            return 0;
+        }
+        int cap = occ * cus;
+        if (cap > 128) cap = 128;
+        return cap;
+    }();
+    return blocks;
+}
+
+template <int Tokens, bool SkipInject = false, bool RouterFuse = false, bool D18 = true>
 bool launch_gr_dense_f16_fused(const float* X, const float* hc_norm,
                                const hip_bfloat16* inject, const __half* down_w,
                                const __half* up_w, float* Xn, hip_bfloat16* Xn_bf16,
@@ -2100,28 +2295,13 @@ bool launch_gr_dense_f16_fused(const float* X, const float* hc_norm,
                                const hip_bfloat16* router_w = nullptr,
                                const float* shared_gate_w = nullptr,
                                float* router_out = nullptr, float* gate_out = nullptr) {
-    static const int blocks = [] {
-        int dev   = 0;
-        int cus   = 0;
-        int occ   = 0;
-        if (hipGetDevice(&dev) != hipSuccess) return 0;
-        if (hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess)
-            return 0;
-        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                &occ, (const void*)gr_dense_f16_fused_kernel<Tokens, SkipInject, RouterFuse>, 256,
-                0) != hipSuccess ||
-            occ <= 0) {
-            return 0;
-        }
-        int cap = occ * cus;
-        if (cap > 128) cap = 128;
-        return cap;
-    }();
+    static_assert(!D18 || Tokens == 4, "D18 GR path is T=4 only");
+    const int blocks = gr_dense_f16_fused_grid<Tokens, SkipInject, RouterFuse, D18>();
     if (blocks <= (SkipInject ? 0 : Tokens)) return false;
-    if constexpr (RouterFuse) {
+    if constexpr (RouterFuse || D18) {
         if (blocks != 128) return false;
     }
-    gr_dense_f16_fused_kernel<Tokens, SkipInject, RouterFuse>
+    gr_dense_f16_fused_kernel<Tokens, SkipInject, RouterFuse, D18>
         <<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
             X, hc_norm, inject, down_w, up_w, Xn, Xn_bf16, lo, lo_bf16, inj_raw, inj_final, mix_out,
             out_ld, router_w, shared_gate_w, router_out, gate_out);
@@ -2137,20 +2317,28 @@ bool gr_dense_f16_fused_dispatch(const float* X, std::int32_t tokens, const floa
                                  hipStream_t stream) {
     const auto* dw = static_cast<const __half*>(down_f16);
     const auto* uw = static_cast<const __half*>(up_f16);
-#define QWR_GR_DENSE_LAUNCH(N)                                                                    \
-    launch_gr_dense_f16_fused<N, SkipInject>(X, hc_norm, inject, dw, uw, Xn, Xn_bf16, lo,          \
-                                             lo_bf16, inj_raw, inj_final, mix_out, out_ld, stream)
+#define QWR_GR_DENSE_LAUNCH_HIST(N)                                                               \
+    launch_gr_dense_f16_fused<N, SkipInject, false, false>(                                       \
+        X, hc_norm, inject, dw, uw, Xn, Xn_bf16, lo, lo_bf16, inj_raw, inj_final, mix_out, out_ld, \
+        stream)
     switch (tokens) {
-    case 1: return QWR_GR_DENSE_LAUNCH(1);
-    case 2: return QWR_GR_DENSE_LAUNCH(2);
-    case 3: return QWR_GR_DENSE_LAUNCH(3);
-    case 4: return QWR_GR_DENSE_LAUNCH(4);
-    case 5: return QWR_GR_DENSE_LAUNCH(5);
-    case 6: return QWR_GR_DENSE_LAUNCH(6);
-    case 7: return QWR_GR_DENSE_LAUNCH(7);
-    default: return QWR_GR_DENSE_LAUNCH(8);
+    case 1: return QWR_GR_DENSE_LAUNCH_HIST(1);
+    case 2: return QWR_GR_DENSE_LAUNCH_HIST(2);
+    case 3: return QWR_GR_DENSE_LAUNCH_HIST(3);
+    case 4:
+        if (d18_gr_enabled() &&
+            gr_dense_f16_fused_grid<4, SkipInject, false, true>() == 128) {
+            return launch_gr_dense_f16_fused<4, SkipInject, false, true>(
+                X, hc_norm, inject, dw, uw, Xn, Xn_bf16, lo, lo_bf16, inj_raw, inj_final,
+                mix_out, out_ld, stream);
+        }
+        return QWR_GR_DENSE_LAUNCH_HIST(4);
+    case 5: return QWR_GR_DENSE_LAUNCH_HIST(5);
+    case 6: return QWR_GR_DENSE_LAUNCH_HIST(6);
+    case 7: return QWR_GR_DENSE_LAUNCH_HIST(7);
+    default: return QWR_GR_DENSE_LAUNCH_HIST(8);
     }
-#undef QWR_GR_DENSE_LAUNCH
+#undef QWR_GR_DENSE_LAUNCH_HIST
 }
 
 bool gr_dense_f16_fused(const float* X, std::int32_t tokens, const float* hc_norm,
@@ -2193,7 +2381,13 @@ bool gr_dense_f16_fused_router_gate(const float* X, std::int32_t tokens, const f
     require(out_ld <= 0 || out_ld == dims::kHidden, kOp, "out_ld must be 0 or kHidden");
     const auto* dw = static_cast<const __half*>(down_f16);
     const auto* uw = static_cast<const __half*>(up_f16);
-    return launch_gr_dense_f16_fused<4, false, true>(
+    if (d18_gr_enabled() &&
+        gr_dense_f16_fused_grid<4, false, true, true>() == 128) {
+        return launch_gr_dense_f16_fused<4, false, true, true>(
+            X, hc_norm, inject, dw, uw, Xn, Xn_bf16, lo, lo_bf16, inj_raw, inj_final, mix_out,
+            out_ld, stream, router_w, shared_gate_w, router_out, gate_out);
+    }
+    return launch_gr_dense_f16_fused<4, false, true, false>(
         X, hc_norm, inject, dw, uw, Xn, Xn_bf16, lo, lo_bf16, inj_raw, inj_final, mix_out, out_ld,
         stream, router_w, shared_gate_w, router_out, gate_out);
 }

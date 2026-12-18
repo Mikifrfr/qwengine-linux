@@ -26,102 +26,6 @@ using namespace qsa_detail;
 constexpr int kPrepareWarps       = 8;
 constexpr int kSingleCtaMaxTokens = 16;
 
-// RMSNorm (eps 1e-6, FP32 multiplier) of one 128-wide row held as dims (lane + 32 s), BF16 rounding,
-// then NeoX RoPE of dims [0, 64) (pairs (i, i + 32) == (s = 0, s = 1) of the same lane), BF16
-// rounding. The rotation is therefore lane-local: no shuffle is needed to find a partner.
-__device__ __forceinline__ void idx_norm_rope_row(float (&x)[4], const float* weight,
-                                                  std::int32_t position, int lane,
-                                                  hip_bfloat16 (&out)[4]) {
-    float sum = 0.0f;
-#pragma unroll
-    for (int s = 0; s < 4; ++s) sum = __fmaf_rn(x[s], x[s], sum);
-    sum             = warp_sum(sum);
-    const float inv = rsqrtf(sum / static_cast<float>(kIdxDim) + kQsaNormEps);
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        out[s] = float_to_bf16(x[s] * inv * weight[lane + 32 * s]);
-        x[s]   = bf16_to_float(out[s]);
-    }
-    float sine, cosine;
-    rope_sincos(position, lane, &sine, &cosine);
-    const float2 rotated = rope_rotate_pair(x[0], x[1], cosine, sine);
-    out[0]               = float_to_bf16(rotated.x);
-    out[1]               = float_to_bf16(rotated.y);
-}
-
-// Row `row` of the prepare work list: rows [0, 4T) are query rows (token-major, head-minor), rows
-// [4T, 4T + blocks) are the batch's completed blocks starting at block p0 / 4.
-template<bool Staged = false>
-__device__ __forceinline__ void prepare_row(int row, const hip_bfloat16* __restrict__ idx,
-                                            std::int32_t p0, std::int32_t tokens,
-                                            const float* __restrict__ q_norm,
-                                            const float* __restrict__ k_norm,
-                                            const hip_bfloat16* __restrict__ ring,
-                                            hip_bfloat16* __restrict__ block_keys,
-                                            hip_bfloat16* __restrict__ q_idx, int lane) {
-    const int query_rows = tokens * kIdxHeads;
-    if (row < query_rows) {
-        const int token = row / kIdxHeads;
-        const int head  = row - token * kIdxHeads;
-        const hip_bfloat16* src =
-            idx + static_cast<std::int64_t>(token) * kIdxLd + head * kIdxDim;
-        float x[4];
-#pragma unroll
-        for (int s = 0; s < 4; ++s) x[s] = bf16_to_float(src[lane + 32 * s]);
-        hip_bfloat16 out[4];
-        idx_norm_rope_row(x, q_norm, p0 + token, lane, out);
-        hip_bfloat16* dst = q_idx + static_cast<std::int64_t>(row) * kIdxDim;
-#pragma unroll
-        for (int s = 0; s < 4; ++s) dst[lane + 32 * s] = out[s];
-        return;
-    }
-    const int block     = p0 / kIdxBlock + (row - query_rows);
-    const int block_end = (p0 + tokens) / kIdxBlock;
-    if (block >= block_end) return;
-    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-    for (int j = 0; j < kIdxBlock; ++j) {
-        const int position = block * kIdxBlock + j;
-        const hip_bfloat16* raw =
-            position >= p0
-                ? idx + static_cast<std::int64_t>(position - p0) * kIdxLd + kIdxHeads * kIdxDim
-                : ring + (position % kIdxRing) * kIdxDim;
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            sum[s] = __fadd_rn(sum[s], bf16_to_float(raw[lane + 32 * s]));
-        }
-    }
-    // mean in FP32, rounded to BF16 (HF: key_groups.float().mean(1).to(bf16)).
-    float x[4];
-#pragma unroll
-    for (int s = 0; s < 4; ++s) x[s] = bf16_to_float(float_to_bf16(sum[s] * 0.25f));
-    hip_bfloat16 out[4];
-    idx_norm_rope_row(x, k_norm, block * kIdxBlock, lane, out);
-    hip_bfloat16* dst = block_keys + (Staged ? 0 : static_cast<std::int64_t>(block) * kIdxDim);
-#pragma unroll
-    for (int s = 0; s < 4; ++s) dst[lane + 32 * s] = out[s];
-}
-
-// Ring update: slot p % 16 <- raw key of p for the batch's last min(T, 16) positions.
-// 16 threads copy one 256-byte row.
-__device__ __forceinline__ void ring_update(const hip_bfloat16* __restrict__ idx, std::int32_t p0,
-                                            std::int32_t tokens, hip_bfloat16* __restrict__ ring,
-                                            int thread, int threads) {
-    const int first = max(0, tokens - kIdxRing);
-    const int units = (tokens - first) * 16;
-    for (int u = thread; u < units; u += threads) {
-        const int token = first + u / 16;
-        const int chunk = u % 16;
-        int4 value;
-        __builtin_memcpy(&value,
-                         idx + static_cast<std::int64_t>(token) * kIdxLd + kIdxHeads * kIdxDim +
-                             chunk * 8,
-                         sizeof(value));
-        __builtin_memcpy(ring + ((p0 + token) % kIdxRing) * kIdxDim + chunk * 8, &value,
-                         sizeof(value));
-    }
-}
-
 // SingleCta: one workgroup processes every row, then (after a barrier that orders the ring reads
 // before the writes) updates the ring. Otherwise every workgroup processes kPrepareWarps rows and
 // the ring is updated by indexer_ring_update_kernel afterwards.
@@ -149,6 +53,35 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     }
 }
 
+// T = 4 tree path: indexer_prepare(tokens = 3) followed by step_tree4_mirror_idx_row in one launch.
+// The 13 prepare rows run one warp each (16 warps), then the q_idx row copy and ring update run
+// after the barrier, preserving the original row arithmetic and exact row-3 byte copy.
+__global__ __launch_bounds__(512) void indexer_prepare_tree4_alias_kernel(
+    const hip_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
+    const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+    hip_bfloat16* __restrict__ ring, hip_bfloat16* __restrict__ block_keys,
+    hip_bfloat16* __restrict__ q_idx) {
+    const int thread          = static_cast<int>(threadIdx.x);
+    const int warp            = thread >> 5;
+    const int lane            = thread & 31;
+    const std::int32_t p0     = positions[0];
+    const int rows = 3 * kIdxHeads + (p0 + 3) / kIdxBlock - p0 / kIdxBlock;
+    for (int row = warp; row < rows; row += 16) {
+        prepare_row(row, idx, p0, 3, q_norm, k_norm, ring, block_keys, q_idx, lane);
+    }
+    __syncthreads();
+    // Exact copy of step_tree4_mirror_idx_row_kernel<<<1, 32>>>: 32 uint4 = 256 bf16.
+    if (thread < 32) {
+        constexpr int kIdxRowVecs = (kIdxHeads * kIdxDim) / 8;
+        auto* dst =
+            reinterpret_cast<uint4*>(q_idx + static_cast<std::size_t>(3) * kIdxRowVecs * 8);
+        const auto* src =
+            reinterpret_cast<const uint4*>(q_idx + static_cast<std::size_t>(1) * kIdxRowVecs * 8);
+        dst[thread] = src[thread];
+    }
+    ring_update(idx, p0, 3, ring, thread, 512);
+}
+
 // The ring is read at most three positions back. Slots +6 and +7 are
 // scratch until commit. Row 3 follows the anchor, independently of A.
 template <int kThreads>
@@ -174,6 +107,29 @@ __global__ __launch_bounds__(kThreads) void indexer_prepare_tree_kernel(
             prepare_row<true>(warp, idx + 3*kIdxLd, p+1, 1, q_norm, k_norm, ring,
                               ring + ((p+7)%kIdxRing)*kIdxDim, q_idx + 3*kIdxHeads*kIdxDim, lane);
     }
+}
+
+// Dense-context prepare (all tokens have nb <= kIdxTopBlocks): the indexer scores are not used
+// (dense selection follows 0..nb-1), so only the pooled block keys and the raw-key ring are needed;
+// the per-query q_idx norm/RoPE rows are skipped. Exact same block-key/ring arithmetic as
+// indexer_prepare_kernel.
+__global__ __launch_bounds__(256) void indexer_prepare_dense_kernel(
+    const hip_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
+    std::int32_t tokens, const float* __restrict__ k_norm, hip_bfloat16* __restrict__ ring,
+    hip_bfloat16* __restrict__ block_keys) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const std::int32_t p0 = positions[0];
+    const int query_rows  = tokens * kIdxHeads;
+    const int block_begin = p0 / kIdxBlock;
+    const int block_end   = (p0 + tokens) / kIdxBlock;
+    for (int b = warp; b < block_end - block_begin; b += kPrepareWarps) {
+        prepare_row(query_rows + b, idx, p0, tokens, nullptr, k_norm, ring, block_keys, nullptr,
+                    lane);
+    }
+    __syncthreads();
+    ring_update(idx, p0, tokens, ring, tid, 256);
 }
 
 __global__ __launch_bounds__(256) void indexer_ring_update_kernel(
@@ -839,6 +795,24 @@ void indexer_prepare_tree4(const hip_bfloat16* idx, const int* positions,
         indexer_prepare_tree_kernel<256><<<1, 256, 0, stream>>>(idx, positions, q_norm, k_norm,
                                                                ring, keys, q_idx);
     }
+}
+
+void indexer_prepare_tree4_alias(const hip_bfloat16* idx, const int* positions,
+                                 const float* q_norm, const float* k_norm, hip_bfloat16* ring,
+                                 hip_bfloat16* keys, hip_bfloat16* q_idx, hipStream_t stream) {
+    indexer_prepare_tree4_alias_kernel<<<1, 512, 0, stream>>>(idx, positions, q_norm, k_norm,
+                                                              ring, keys, q_idx);
+}
+
+void indexer_prepare_dense(const hip_bfloat16* idx, const std::int32_t* positions,
+                           std::int32_t tokens, const float* k_norm, hip_bfloat16* ring,
+                           hip_bfloat16* block_keys, hipStream_t stream) {
+    if (tokens <= 0) return;
+    if (tokens > kSingleCtaMaxTokens) {
+        throw std::invalid_argument("indexer_prepare_dense: tokens must be in [1, 16]");
+    }
+    indexer_prepare_dense_kernel<<<1, kPrepareWarps * 32, 0, stream>>>(idx, positions, tokens,
+                                                                     k_norm, ring, block_keys);
 }
 
 void indexer_prepare(const hip_bfloat16* idx, const std::int32_t* positions, std::int32_t tokens,

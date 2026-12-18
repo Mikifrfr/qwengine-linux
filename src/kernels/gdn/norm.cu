@@ -164,7 +164,9 @@ void gdn_out_norm_rot_exl3(const hip_bfloat16* core, const hip_bfloat16* z, std:
     require(z_ld >= gdn_dims::kValueDim && z_ld % 4 == 0, kOp, "invalid z row stride");
     require(tokens >= 1, kOp, "tokens must be positive");
     const std::int64_t rows = static_cast<std::int64_t>(tokens) * gdn_dims::kValueHeads;
-    if (gdn::mixer_enabled() && tokens <= 8) {
+    if ((gdn::mixer_enabled() || gdn::d18_gdn_enabled()) && tokens <= 8) {
+        // QWR_D18_GDN=1: one wave per CTA spreads the T=4 layer's 128 wave-rows across all CUs
+        // instead of 16 eight-warp CTAs; same per-row arithmetic and output layout.
         gdn_out_norm_rot_exl3_kernel<1><<<dim3(static_cast<unsigned>(rows)),
                                            dim3(gdn::kWaveSize), 0, stream>>>(
             core, z, std::int64_t(z_ld), w, static_cast<const __half*>(out_suh), xr_out, rows);

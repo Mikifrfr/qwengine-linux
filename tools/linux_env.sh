@@ -28,3 +28,10 @@ export QWR_SUP12_ROT_DEDUP=1      # fuse dedup into rot_up for v2f (bit-identica
 export QWR_SUP12_COMBINE_64=1     # 1-warp combine_shared grid (bit-identical X)
 export QWR_SUP_FORK=1             # overlap verify folds with MTP draft chain (bit-identical)
 export QWR_V2F_ROT_DN=1          # fold GDN down-input rotation into v2f up epilogue (bit-identical)
+export QWR_VA_TOPK_FAST=1         # exact parallel T=4 top-8 routing (bit-identical)
+export QWR_VA_RESIDENT=1          # in-place MTP proposal bridge + mapped output copy + PLE overlap (bit-identical)
+
+export QWR_D18_GDN=1            # tree-parallel GDN verify + 1-warp norm + capped contiguous tree fold (bit-identical)
+export QWR_D18_MOE=1            # split T=4 up-verify gate/up warps across 16 warps (bit-identical)
+export QWR_D18_GR=1             # paired GR dense-f16 down rows + lane-parallel epilogues (bit-identical; code default on)
+# QWR_D18_GDN_FOLD=1 isolates capped contiguous tree fold when QWR_D18_GDN is unset; 0 forces full grid.

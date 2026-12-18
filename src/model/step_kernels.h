@@ -507,7 +507,8 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hip
 void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, std::int32_t gate_ld,
                          hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                          const StepOutDev* out, float* x_ar, hipStream_t s, bool tree4 = false,
-                         const StepScratch* scratch = nullptr, std::int32_t tree_base = 3);
+                         const StepScratch* scratch = nullptr, std::int32_t tree_base = 3,
+                         bool copy_q_idx = true);
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
                      std::int32_t slot, hipStream_t s);
 

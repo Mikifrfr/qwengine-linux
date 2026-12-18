@@ -164,6 +164,138 @@ __global__ void __launch_bounds__(kPreWarps * 32) moe_prefill_topk_kernel(
     }
 }
 
+__device__ __forceinline__ bool va_topk_better(float a, int ia, float b, int ib) {
+    return a > b || (a == b && ia < ib);
+}
+
+// Exact descending bitonic warp sort under va_topk_better (ties by smaller expert id).
+__device__ __forceinline__ void va_topk_sort32_desc(float& val, int& id, int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool asc = ((lane & size) != 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const float ov          = __shfl_xor(val, stride);
+            const int oi            = __shfl_xor(id, stride);
+            const bool lo_lane      = ((lane & stride) == 0);
+            const bool take_better  = (lo_lane != asc);
+            const bool other_better = va_topk_better(ov, oi, val, id);
+            if (take_better == other_better) {
+                val = ov;
+                id  = oi;
+            }
+        }
+    }
+}
+
+// QWR_VA_TOPK_FAST=1: T=4 decode routing with one 256-thread block per token.
+// Warp 0 reproduces the exact matched softmax (same lane/i grouping, expf, sequential
+// psum then warp butterfly, inv_sum multiply). All 8 warps then sort their 32 experts and
+// the 64 warp-top-8 candidates are ranked in parallel, preserving exact idx/wts/sh_gate.
+__global__ void __launch_bounds__(256) moe_route_topk_t4_kernel(
+    const float* __restrict__ logits, std::int32_t ld, const float* __restrict__ shared_logits,
+    std::int32_t* __restrict__ idx, float* __restrict__ wts, float* __restrict__ sh_gate,
+    std::int32_t active_k, std::int32_t min_k = kMoeTopK, float eq4_mass = 1.0f) {
+    const int t    = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* row = logits + static_cast<std::int64_t>(t) * ld;
+
+    __shared__ float s_prob[kMoeExperts];
+    __shared__ float s_cand_val[kPreWarps * kMoeTopK];
+    __shared__ int s_cand_id[kPreWarps * kMoeTopK];
+    __shared__ int s_out_id[kMoeTopK];
+    __shared__ float s_out_w[kMoeTopK];
+
+    if (warp == 0) {
+        float v[8];
+        float vmax = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = row[lane + 32 * i];
+            vmax = fmaxf(vmax, v[i]);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor(vmax, o));
+
+        float p[8];
+        float psum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            p[i] = expf(v[i] - vmax);
+            psum += p[i];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) psum += __shfl_xor(psum, o);
+        const float inv_sum = 1.0f / psum;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s_prob[lane + 32 * i] = p[i] * inv_sum;
+    }
+    __syncthreads();
+
+    float val = s_prob[tid];
+    int id    = tid;
+    va_topk_sort32_desc(val, id, lane);
+    if (lane < kMoeTopK) {
+        s_cand_val[warp * kMoeTopK + lane] = val;
+        s_cand_id[warp * kMoeTopK + lane]  = id;
+    }
+    __syncthreads();
+
+    {
+        const int cand = tid >> 2;   // 0..63 candidate across the eight warp lists
+        const int part = tid & 3;    // four threads split the 64 comparisons
+        const float p  = s_cand_val[cand];
+        const int cid  = s_cand_id[cand];
+        int rank       = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int idx = j * 4 + part;
+            rank += va_topk_better(s_cand_val[idx], s_cand_id[idx], p, cid) ? 1 : 0;
+        }
+        rank += __shfl_xor(rank, 1);
+        rank += __shfl_xor(rank, 2);
+        if (part == 0 && rank < kMoeTopK) {
+            s_out_id[rank] = cid;
+            s_out_w[rank]  = p;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int sel_e[kMoeTopK];
+        float sel_w[kMoeTopK];
+#pragma unroll
+        for (int k = 0; k < kMoeTopK; ++k) {
+            sel_e[k] = s_out_id[k];
+            sel_w[k] = s_out_w[k];
+        }
+        float wsum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kMoeTopK; ++k) wsum += sel_w[k];
+        const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
+        float cum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kMoeTopK; ++k) {
+            const float wn  = sel_w[k] * inv_w;
+            const bool keep = (k < active_k) && (k < min_k || cum < eq4_mass);
+            if (keep) cum += wn;
+            const int eid  = keep ? sel_e[k] : -1;
+            const float ew = keep ? wn : 0.0f;
+            idx[static_cast<std::size_t>(t) * kMoeTopK + k] = eid;
+            wts[static_cast<std::size_t>(t) * kMoeTopK + k] = ew;
+        }
+        float gate = 1.0f;
+        if (shared_logits != nullptr) {
+            gate = shared_logits[t];
+        } else if (ld >= kMoeExperts + 1) {
+            gate = row[kMoeExperts];
+        }
+        sh_gate[t] = sigmoid(gate);
+    }
+}
+
 // ------------------------------------------------------------------------------------ route
 __global__ void __launch_bounds__(256) moe_prefill_route_kernel(const std::int32_t* __restrict__ idx,
                                                                 std::int32_t T,
@@ -483,6 +615,19 @@ void moe_route_topk(const float* router_logits, std::int32_t router_ld,
     require(router_logits != nullptr && idx != nullptr && wts != nullptr && sh_gate != nullptr,
             "moe_route_topk: null pointer");
     require(router_ld >= kMoeExperts, "moe_route_topk: router_ld < 256");
+    static const bool topk_fast = [] {
+        const char* v = std::getenv("QWR_VA_TOPK_FAST");
+        return v != nullptr && std::atoi(v) == 1;
+    }();
+    if (topk_fast && T == 4) {
+        moe_route_topk_t4_kernel<<<T, 256, 0, stream>>>(
+            router_logits, router_ld, shared_logits, idx, wts, sh_gate, env_moe_eq4_k(),
+            env_moe_eq4_mink(), env_moe_eq4_mass());
+        if (hipGetLastError() != hipSuccess) {
+            throw std::runtime_error("moe_route_topk: fast launch failed");
+        }
+        return;
+    }
     // Same top-k kernel as the prefill route, minus the per-layer counts memset and the unused
     // atomicAdd: idx/wts/sh_gate are bit-identical to moe_route_prefill for the same logits.
     const int tw = (T + kPreWarps - 1) / kPreWarps;

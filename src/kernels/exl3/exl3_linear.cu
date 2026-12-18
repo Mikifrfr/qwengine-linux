@@ -429,6 +429,22 @@ bool ov2_dense_enabled() {
     return enabled;
 }
 
+// Dense CB2 fast reader (default ON; QWR_EXL3_DENSE_FAST=0 restores the legacy dense kernels).
+// The 5-bit mul1 kernels decode the two overlapping 32-bit field windows directly (field_frags_
+// 5_cb2), use an unclamped steady-state prefetch loop that consumes its prefetched tiles without
+// the legacy end-of-slice duplicate loads, and load the shared-expert direct readers with one
+// aligned uint2 payload plus the single remaining word instead of two overlapping uint2 pairs.
+// Every path preserves the exact dword_field input words, mul1_2 pair order, kt order and fdot2
+// order, so all partials stay bit-identical.
+bool dense_fast_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_EXL3_DENSE_FAST");
+        if (v == nullptr || v[0] == '\0') return true;
+        return std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 // xor 1 then xor 2 over the quad, without the ds_bpermute round trip of __shfl_xor. The add tree is
 // identical (s[a] = acc[a] + acc[a^1], then t[a] = s[a] + s[a^2]), so the output is byte-identical.
 __device__ __forceinline__ float dpp_xor1(float v) {
@@ -503,6 +519,35 @@ __device__ __forceinline__ void dword_field_frags(const u32 (&f)[3], __half2 (&h
     }
 }
 
+// Specialized 5-bit CB=2 field decode: the lane's 8 states are the 16-bit windows at 5-bit
+// offsets 0,5,...,35 of the right-aligned 51-bit field F=(w0:w1:w2)>>qsh. Its upper half
+// (states 0..3, F bits 20..51) is F>>20, and for every 5-bit lane qsh+20 lies in [36,60], so it is
+// one funnel alignbit(w0,w1,(qsh+20)&31). The lower half is F&0xffffffff, one more funnel.
+// Eight constant 16-bit extracts feed the same mul1_2 pairs in the same order as
+// dword_field_frags<5,2>, so the fragments are bit-identical.
+__device__ __forceinline__ void field_frags_5_cb2(u32 w0, u32 w1, u32 w2, int qsh,
+                                                  __half2 (&f)[4]) {
+    const bool hi  = qsh >= 32;
+    const int sh   = qsh & 31;
+    const int sh2  = (qsh + 20) & 31;
+    const u32 a    = hi ? w0 : w1;
+    const u32 b    = hi ? w1 : w2;
+    const u32 g0   = __builtin_amdgcn_alignbit(a, b, sh);
+    const u32 g1   = __builtin_amdgcn_alignbit(w0, w1, sh2);
+    const u32 u0   = g0 & 0xffffu;
+    const u32 u1   = (g0 >> 5) & 0xffffu;
+    const u32 u2   = (g0 >> 10) & 0xffffu;
+    const u32 u3   = (g0 >> 15) & 0xffffu;
+    const u32 v0   = g1 & 0xffffu;
+    const u32 v1   = (g1 >> 5) & 0xffffu;
+    const u32 v2   = (g1 >> 10) & 0xffffu;
+    const u32 v3   = (g1 >> 15) & 0xffffu;
+    f[0]           = exl3::mul1_2(v3, v2);
+    f[1]           = exl3::mul1_2(v1, v0);
+    f[2]           = exl3::mul1_2(u3, u2);
+    f[3]           = exl3::mul1_2(u1, u0);
+}
+
 // Two-word field decode with explicit codebook selector.
 template <int bits, int CB>
 __device__ __forceinline__ void pair_field_frags(u32 w0, u32 w1, std::int32_t sh,
@@ -529,6 +574,40 @@ __device__ __forceinline__ void shfl_tile_window(uint2 v, int kp, int kq, uint2&
     av.y = __shfl(v.y, kp);
     bv.x = __shfl(v.x, kq);
     bv.y = __shfl(v.y, kq);
+}
+
+// Per-lane geometry for the aligned 3-word payload load used by the shared-expert direct readers
+// (bits >= 5; all callers are 5/6-bit CB=2). `own_off` is an even word index, `extra_off` one
+// wrapped word index. Coalesced dense kernels use the two-window 5-bit decode instead.
+template <int bits>
+__device__ __forceinline__ void tri_word_geom(std::int32_t lane, std::int32_t& own_off,
+                                              std::int32_t& extra_off, bool& odd,
+                                              std::int32_t& qsh) {
+    constexpr std::int32_t kWords = 8 * bits;
+    const std::int32_t at = lane * 8 * bits + bits - 16;
+    const std::int32_t r0 = at >> 5;
+    const std::int32_t o0 = at & 31;
+    std::int32_t p = r0 & ~1;
+    if (p < 0) p += kWords;
+    std::int32_t q = p + 2;
+    if (q >= kWords) q -= kWords;
+    odd       = (r0 & 1) != 0;
+    own_off   = odd ? q : p;
+    extra_off = odd ? (p + 1) : q;
+    qsh       = 80 - o0 - 7 * bits;
+}
+
+// Load the lane's three state words from one aligned dwordx2 payload plus one scalar word.
+// Same word selection as the p/q pair window: even -> (own.x, own.y, extra),
+// odd -> (extra, own.x, own.y).
+__device__ __forceinline__ void tri_word_load(const u32* __restrict__ tile, int own_off,
+                                              int extra_off, bool odd, u32& w0, u32& w1,
+                                              u32& w2) {
+    const uint2 own = *reinterpret_cast<const uint2*>(tile + own_off);
+    const u32 ex    = tile[extra_off];
+    w0              = odd ? ex : own.x;
+    w1              = odd ? own.x : own.y;
+    w2              = odd ? own.y : ex;
 }
 
 // QWR_C14_DENSE_SHFL=1 (default OFF): single-load coalesced warp-shuffle trellis reader for
@@ -590,7 +669,8 @@ __device__ __forceinline__ void shfl_frags_68(uint2 v, int lane, int lp, int lq,
 template <int bits, int Depth, int CB = 1>
 __global__ __launch_bounds__(kGemvWarps * 32) void gemv_pair_kernel(
     const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
-    float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice) {
+    float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice,
+    bool tri = false) {
     constexpr int kWords = 8 * bits;
     constexpr int D      = Depth;
     const int lane  = static_cast<int>(threadIdx.x) & 31;
@@ -665,6 +745,78 @@ __global__ __launch_bounds__(kGemvWarps * 32) void gemv_pair_kernel(
             pair_field_frags<bits, CB>(tp[i0], tp[i1], sh, f);
             dot(kt, f);
             tp += tile_stride;
+        }
+    } else if (tri) {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        const int kp   = p >> 1;
+        const int kq   = q >> 1;
+        const int pairs = kWords >> 1;
+        const int load_lane = lane < pairs ? lane : 0;
+        auto frags = [&](uint2 v, __half2 (&f)[4]) {
+            uint2 av, bv;
+            shfl_tile_window(v, kp, kq, av, bv);
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            if constexpr (bits == 5 && CB == 2) {
+                field_frags_5_cb2(w0, w1, w2, qsh, f);
+            } else {
+                u32 fw[3];
+                dword_field_words(w0, w1, w2, qsh, fw);
+                dword_field_frags<bits, CB>(fw, f);
+            }
+        };
+        const u32* tp = tile0;
+        uint2 V[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
+        }
+        const std::size_t tri_strideD = static_cast<std::size_t>(D) * tile_stride;
+        std::size_t tri_pre[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) tri_pre[d] = static_cast<std::size_t>(D + d) * tile_stride;
+        int kt = kt_begin;
+        for (; kt + 2 * D <= kt_end; kt += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + tri_pre[d];
+                const uint2 Vn = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt + d, f);
+                V[d] = Vn;
+            }
+            tp += tri_strideD;
+        }
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            if (kt < kt_end) {
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt, f);
+                ++kt;
+            }
+        }
+        if (kt < kt_end) {
+            tp += tri_strideD;
+            for (; kt < kt_end; ++kt) {
+                const uint2 Vv = *reinterpret_cast<const uint2*>(tp + 2 * load_lane);
+                __half2 f[4];
+                frags(Vv, f);
+                dot(kt, f);
+                tp += tile_stride;
+            }
         }
     } else {
         // p = first word of the even-aligned four-word window that contains i0..i0+2.
@@ -743,7 +895,8 @@ __global__ __launch_bounds__(kGemvWarps * 32) void gemv_pair_kernel(
 template <int bits, int Tokens, bool Shfl = false, int CB = 1>
 __global__ __launch_bounds__(kGemvWarps * 32) void gemv_rows_kernel(
     const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
-    float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice) {
+    float* __restrict__ part, std::int32_t k, std::int32_t n, std::int32_t kt_per_slice,
+    bool tri = false) {
     static_assert(Tokens >= 2 && Tokens <= 6, "verify T6: rows 2..6");
     constexpr int kWords = 8 * bits;
     constexpr int D      = 2;  // two tiles in flight, as in the MoE verify strip loop
@@ -867,6 +1020,78 @@ __global__ __launch_bounds__(kGemvWarps * 32) void gemv_rows_kernel(
             shfl_frags_68<bits>(Vv, lane, lp, lq, odd, qsh, f);
             dot(kt, f);
             tp += tile_stride;
+        }
+    } else if (tri) {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        const int kp   = p >> 1;
+        const int kq   = q >> 1;
+        const int pairs = kWords >> 1;
+        const int load_lane = lane < pairs ? lane : 0;
+        auto frags = [&](uint2 v, __half2 (&f)[4]) {
+            uint2 av, bv;
+            shfl_tile_window(v, kp, kq, av, bv);
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            if constexpr (bits == 5 && CB == 2) {
+                field_frags_5_cb2(w0, w1, w2, qsh, f);
+            } else {
+                u32 fw[3];
+                dword_field_words(w0, w1, w2, qsh, fw);
+                dword_field_frags<bits, CB>(fw, f);
+            }
+        };
+        const u32* tp = tile0;
+        uint2 V[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
+        }
+        const std::size_t tri_strideD = static_cast<std::size_t>(D) * tile_stride;
+        std::size_t tri_pre[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) tri_pre[d] = static_cast<std::size_t>(D + d) * tile_stride;
+        int kt = kt_begin;
+        for (; kt + 2 * D <= kt_end; kt += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + tri_pre[d];
+                const uint2 Vn = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt + d, f);
+                V[d] = Vn;
+            }
+            tp += tri_strideD;
+        }
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            if (kt < kt_end) {
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt, f);
+                ++kt;
+            }
+        }
+        if (kt < kt_end) {
+            tp += tri_strideD;
+            for (; kt < kt_end; ++kt) {
+                const uint2 Vv = *reinterpret_cast<const uint2*>(tp + 2 * load_lane);
+                __half2 f[4];
+                frags(Vv, f);
+                dot(kt, f);
+                tp += tile_stride;
+            }
         }
     } else {
         const int at = lane * 8 * bits + bits - 16;
@@ -1167,7 +1392,7 @@ template <int bits, int Tokens, int MaxChunks = 2, bool Shfl = false, int CB = 1
 __global__ __launch_bounds__(kSupThreads) void gemv_sup_kernel(
     const Bf16* __restrict__ x, const __half* __restrict__ suh,
     const std::uint16_t* __restrict__ trellis, float* __restrict__ part, std::int32_t k,
-    std::int32_t n, std::int32_t kt_per_slice) {
+    std::int32_t n, std::int32_t kt_per_slice, bool tri = false) {
     static_assert(Tokens >= 2 && Tokens <= 8, "SUP dense: rows 2..8");
     static_assert(MaxChunks == 2 || MaxChunks == 4, "SUP dense: 2 or 4 128-wide chunks");
     constexpr int kWords    = 8 * bits;
@@ -1318,6 +1543,71 @@ __global__ __launch_bounds__(kSupThreads) void gemv_sup_kernel(
             dot(ktl, f);
             tp += tile_stride;
         }
+    } else if (tri && CB == 2) {
+        int own_off, extra_off, qsh;
+        bool odd;
+        tri_word_geom<bits>(lane, own_off, extra_off, odd, qsh);
+        auto frags = [&](const uint2& own, u32 ex, __half2 (&f)[4]) {
+            const u32 w0 = odd ? ex : own.x;
+            const u32 w1 = odd ? own.x : own.y;
+            const u32 w2 = odd ? own.y : ex;
+            if constexpr (bits == 5 && CB == 2) {
+                field_frags_5_cb2(w0, w1, w2, qsh, f);
+            } else {
+                u32 fw[3];
+                dword_field_words(w0, w1, w2, qsh, fw);
+                dword_field_frags<bits, CB>(fw, f);
+            }
+        };
+        const u32* tp = tile0;
+        uint2 V[D];
+        u32 E[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = *reinterpret_cast<const uint2*>(src + own_off);
+            E[d] = src[extra_off];
+        }
+        const std::size_t tri_strideD = static_cast<std::size_t>(D) * tile_stride;
+        std::size_t tri_pre[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) tri_pre[d] = static_cast<std::size_t>(D + d) * tile_stride;
+        int ktl = 0;
+        for (; ktl + 2 * D <= avail; ktl += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + tri_pre[d];
+                const uint2 Vn = *reinterpret_cast<const uint2*>(src + own_off);
+                const u32 En   = src[extra_off];
+                __half2 f[4];
+                frags(V[d], E[d], f);
+                dot(ktl + d, f);
+                V[d] = Vn;
+                E[d] = En;
+            }
+            tp += tri_strideD;
+        }
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            if (ktl < avail) {
+                __half2 f[4];
+                frags(V[d], E[d], f);
+                dot(ktl, f);
+                ++ktl;
+            }
+        }
+        if (ktl < avail) {
+            tp += tri_strideD;
+            for (; ktl < avail; ++ktl) {
+                const uint2 Vv = *reinterpret_cast<const uint2*>(tp + own_off);
+                const u32 Ev   = tp[extra_off];
+                __half2 f[4];
+                frags(Vv, Ev, f);
+                dot(ktl, f);
+                tp += tile_stride;
+            }
+        }
     } else {
         const int at = lane * 8 * bits + bits - 16;
         const int r0 = at >> 5;
@@ -1402,7 +1692,7 @@ __global__ __launch_bounds__(kSupThreads) void gemv_sup_pair_kernel(
     const Bf16* __restrict__ x, const __half* __restrict__ gate_suh,
     const __half* __restrict__ up_suh, const std::uint16_t* __restrict__ gate_trellis,
     const std::uint16_t* __restrict__ up_trellis, float* __restrict__ part_gu, std::int32_t k,
-    std::int32_t n, std::int32_t kt_per_slice, std::int32_t slices) {
+    std::int32_t n, std::int32_t kt_per_slice, std::int32_t slices, bool tri = false) {
     static_assert(bits >= 5, "SUP6 pair: bits >= 5");
     static_assert(Tokens >= 2 && Tokens <= 8, "SUP6 pair: rows 2..8");
     constexpr int kWords = 8 * bits;
@@ -1517,6 +1807,71 @@ __global__ __launch_bounds__(kSupThreads) void gemv_sup_pair_kernel(
             shfl_frags_68<bits>(Vv, lane, lp, lq, odd, qsh, f);
             dot(ktl, f);
             tp += tile_stride;
+        }
+    } else if (tri && CB == 2) {
+        int own_off, extra_off, qsh;
+        bool odd;
+        tri_word_geom<bits>(lane, own_off, extra_off, odd, qsh);
+        auto frags = [&](const uint2& own, u32 ex, __half2 (&f)[4]) {
+            const u32 w0 = odd ? ex : own.x;
+            const u32 w1 = odd ? own.x : own.y;
+            const u32 w2 = odd ? own.y : ex;
+            if constexpr (bits == 5 && CB == 2) {
+                field_frags_5_cb2(w0, w1, w2, qsh, f);
+            } else {
+                u32 fw[3];
+                dword_field_words(w0, w1, w2, qsh, fw);
+                dword_field_frags<bits, CB>(fw, f);
+            }
+        };
+        const u32* tp = tile0;
+        uint2 V[D];
+        u32 E[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = *reinterpret_cast<const uint2*>(src + own_off);
+            E[d] = src[extra_off];
+        }
+        const std::size_t tri_strideD = static_cast<std::size_t>(D) * tile_stride;
+        std::size_t tri_pre[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) tri_pre[d] = static_cast<std::size_t>(D + d) * tile_stride;
+        int ktl = 0;
+        for (; ktl + 2 * D <= avail; ktl += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + tri_pre[d];
+                const uint2 Vn = *reinterpret_cast<const uint2*>(src + own_off);
+                const u32 En   = src[extra_off];
+                __half2 f[4];
+                frags(V[d], E[d], f);
+                dot(ktl + d, f);
+                V[d] = Vn;
+                E[d] = En;
+            }
+            tp += tri_strideD;
+        }
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            if (ktl < avail) {
+                __half2 f[4];
+                frags(V[d], E[d], f);
+                dot(ktl, f);
+                ++ktl;
+            }
+        }
+        if (ktl < avail) {
+            tp += tri_strideD;
+            for (; ktl < avail; ++ktl) {
+                const uint2 Vv = *reinterpret_cast<const uint2*>(tp + own_off);
+                const u32 Ev   = tp[extra_off];
+                __half2 f[4];
+                frags(Vv, Ev, f);
+                dot(ktl, f);
+                tp += tile_stride;
+            }
         }
     } else {
         auto load = [&](const u32* t, uint2& av, uint2& bv) {
@@ -1800,7 +2155,7 @@ __global__ __launch_bounds__(kSupThreads) void gemv_sup_kvi_kernel(
 template <int Tokens>
 __global__ __launch_bounds__(kSupThreads) void gemv_sup_kv_cb2_kernel(
     const Bf16* __restrict__ x, Exl3Weight wk, Exl3Weight wv, float* __restrict__ part_k,
-    float* __restrict__ part_v, std::int32_t kt_per_slice) {
+    float* __restrict__ part_v, std::int32_t kt_per_slice, bool tri = false) {
     constexpr int bits = 5;
     constexpr int kWords = 8 * bits;
     constexpr int D      = 2;
@@ -1883,59 +2238,126 @@ __global__ __launch_bounds__(kSupThreads) void gemv_sup_kv_cb2_kernel(
     const u32* tile0 = tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile) * kWords;
     const u32* last  = tile0 + static_cast<std::size_t>(avail - 1) * tile_stride;
 
-    const int at = lane * 8 * bits + bits - 16;
-    const int r0 = at >> 5;
-    const int o0 = at & 31;
-    int p = r0 & ~1;
-    if (p < 0) p += kWords;
-    int q = p + 2;
-    if (q >= kWords) q -= kWords;
-    const bool odd = (r0 & 1) != 0;
-    const int qsh  = 80 - o0 - 7 * bits;
-    const int kp   = p >> 1;
-    const int kq   = q >> 1;
-    const int pairs = kWords >> 1;
-    auto frags = [&](uint2 v, __half2 (&f)[4]) {
-        uint2 av, bv;
-        shfl_tile_window(v, kp, kq, av, bv);
-        const u32 w0 = odd ? av.y : av.x;
-        const u32 w1 = odd ? bv.x : av.y;
-        const u32 w2 = odd ? bv.y : bv.x;
-        u32 fw[3];
-        dword_field_words(w0, w1, w2, qsh, fw);
-        dword_field_frags<5, 2>(fw, f);
-    };
     const u32* tp = tile0;
     uint2 V[D];
-#pragma unroll
-    for (int d = 0; d < D; ++d) {
-        const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
-        if (src > last) src = last;
-        V[d] = tile_pair_load(src, lane, pairs);
-    }
-    int ktl = 0;
-    for (; ktl + D <= avail; ktl += D) {
-        const int lim = avail - 1 - ktl;
+    if (tri) {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        const int kp   = p >> 1;
+        const int kq   = q >> 1;
+        const int pairs = kWords >> 1;
+        const int load_lane = lane < pairs ? lane : 0;
+        auto frags = [&](uint2 v, __half2 (&f)[4]) {
+            uint2 av, bv;
+            shfl_tile_window(v, kp, kq, av, bv);
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            field_frags_5_cb2(w0, w1, w2, qsh, f);
+        };
+        const u32* tp = tile0;
+        uint2 V[D];
 #pragma unroll
         for (int d = 0; d < D; ++d) {
-            const int pd   = (D + d) <= lim ? (D + d) : lim;
-            const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
-            const uint2 Vn = tile_pair_load(src, lane, pairs);
-            __half2 f[4];
-            frags(V[d], f);
-            dot(ktl + d, f);
-            V[d] = Vn;
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
         }
-        tp += static_cast<std::size_t>(D) * tile_stride;
+        const std::size_t tri_strideD = static_cast<std::size_t>(D) * tile_stride;
+        std::size_t tri_pre[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) tri_pre[d] = static_cast<std::size_t>(D + d) * tile_stride;
+        int ktl = 0;
+        for (; ktl + 2 * D <= avail; ktl += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + tri_pre[d];
+                const uint2 Vn = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
+                __half2 f[4];
+                frags(V[d], f);
+                dot(ktl + d, f);
+                V[d] = Vn;
+            }
+            tp += tri_strideD;
+        }
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            if (ktl < avail) {
+                __half2 f[4];
+                frags(V[d], f);
+                dot(ktl, f);
+                ++ktl;
+            }
+        }
+        if (ktl < avail) {
+            tp += tri_strideD;
+            for (; ktl < avail; ++ktl) {
+                const uint2 Vv = *reinterpret_cast<const uint2*>(tp + 2 * load_lane);
+                __half2 f[4];
+                frags(Vv, f);
+                dot(ktl, f);
+                tp += tile_stride;
+            }
+        }
+    } else {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        const int kp   = p >> 1;
+        const int kq   = q >> 1;
+        const int pairs = kWords >> 1;
+        auto frags = [&](uint2 v, __half2 (&f)[4]) {
+            uint2 av, bv;
+            shfl_tile_window(v, kp, kq, av, bv);
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            u32 fw[3];
+            dword_field_words(w0, w1, w2, qsh, fw);
+            dword_field_frags<5, 2>(fw, f);
+        };
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = tile_pair_load(src, lane, pairs);
+        }
+        int ktl = 0;
+        for (; ktl + D <= avail; ktl += D) {
+            const int lim = avail - 1 - ktl;
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd   = (D + d) <= lim ? (D + d) : lim;
+                const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
+                const uint2 Vn = tile_pair_load(src, lane, pairs);
+                __half2 f[4];
+                frags(V[d], f);
+                dot(ktl + d, f);
+                V[d] = Vn;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; ktl < avail; ++ktl) {
+            const uint2 Vv = tile_pair_load(tp, lane, pairs);
+            __half2 f[4];
+            frags(Vv, f);
+            dot(ktl, f);
+            tp += tile_stride;
+        }
     }
-    for (; ktl < avail; ++ktl) {
-        const uint2 Vv = tile_pair_load(tp, lane, pairs);
-        __half2 f[4];
-        frags(Vv, f);
-        dot(ktl, f);
-        tp += tile_stride;
-    }
-
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
         acc[t][0] += dpp_xor1(acc[t][0]);
@@ -2476,7 +2898,7 @@ __global__ __launch_bounds__(256) void gemv_rows_qkvz_had_pair_kernel(
     std::int32_t slices_a, std::int32_t per_b, std::int32_t slices_b,
     float* __restrict__ part_a, float* __restrict__ part_b, Bf16* __restrict__ out,
     std::int32_t out_ld, const Bf16* __restrict__ x_ab, const float* __restrict__ w_ab,
-    float* __restrict__ out_ab) {
+    float* __restrict__ out_ab, bool tri = false) {
     static_assert(Tokens >= 2 && Tokens <= 8);
     constexpr int bits  = 5;
     constexpr int kWords = 8 * bits;
@@ -2572,57 +2994,125 @@ __global__ __launch_bounds__(256) void gemv_rows_qkvz_had_pair_kernel(
     const int avail = kt_end - kt_begin;
     const u32* last = tile0 + static_cast<std::size_t>(avail - 1) * tile_stride;
 
-    const int at = lane * 8 * bits + bits - 16;
-    const int r0 = at >> 5;
-    const int o0 = at & 31;
-    int p = r0 & ~1;
-    if (p < 0) p += kWords;
-    int q = p + 2;
-    if (q >= kWords) q -= kWords;
-    const bool odd = (r0 & 1) != 0;
-    const int qsh  = 80 - o0 - 7 * bits;
-    const int kp   = p >> 1;
-    const int kq   = q >> 1;
-    const int pairs = kWords >> 1;
-    auto frags = [&](uint2 v, __half2 (&f)[4]) {
-        uint2 av, bv;
-        shfl_tile_window(v, kp, kq, av, bv);
-        const u32 w0 = odd ? av.y : av.x;
-        const u32 w1 = odd ? bv.x : av.y;
-        const u32 w2 = odd ? bv.y : bv.x;
-        u32 fw[3];
-        dword_field_words(w0, w1, w2, qsh, fw);
-        dword_field_frags<bits, 2>(fw, f);
-    };
     const u32* tp = tile0;
     uint2 V[D];
-#pragma unroll
-    for (int d = 0; d < D; ++d) {
-        const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
-        if (src > last) src = last;
-        V[d] = tile_pair_load(src, lane, pairs);
-    }
-    int kt = kt_begin;
-    for (; kt + D <= kt_end; kt += D) {
-        const int lim = kt_end - 1 - kt;
+    if (tri) {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        const int kp   = p >> 1;
+        const int kq   = q >> 1;
+        const int pairs = kWords >> 1;
+        const int load_lane = lane < pairs ? lane : 0;
+        auto frags = [&](uint2 v, __half2 (&f)[4]) {
+            uint2 av, bv;
+            shfl_tile_window(v, kp, kq, av, bv);
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            field_frags_5_cb2(w0, w1, w2, qsh, f);
+        };
+        const u32* tp = tile0;
+        uint2 V[D];
 #pragma unroll
         for (int d = 0; d < D; ++d) {
-            const int pd   = (D + d) <= lim ? (D + d) : lim;
-            const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
-            const uint2 Vn = tile_pair_load(src, lane, pairs);
-            __half2 f[4];
-            frags(V[d], f);
-            dot(kt + d, f);
-            V[d] = Vn;
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
         }
-        tp += static_cast<std::size_t>(D) * tile_stride;
-    }
-    for (; kt < kt_end; ++kt) {
-        const uint2 Vv = tile_pair_load(tp, lane, pairs);
-        __half2 f[4];
-        frags(Vv, f);
-        dot(kt, f);
-        tp += tile_stride;
+        const std::size_t tri_strideD = static_cast<std::size_t>(D) * tile_stride;
+        std::size_t tri_pre[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) tri_pre[d] = static_cast<std::size_t>(D + d) * tile_stride;
+        int kt = kt_begin;
+        for (; kt + 2 * D <= kt_end; kt += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + tri_pre[d];
+                const uint2 Vn = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt + d, f);
+                V[d] = Vn;
+            }
+            tp += tri_strideD;
+        }
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            if (kt < kt_end) {
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt, f);
+                ++kt;
+            }
+        }
+        if (kt < kt_end) {
+            tp += tri_strideD;
+            for (; kt < kt_end; ++kt) {
+                const uint2 Vv = *reinterpret_cast<const uint2*>(tp + 2 * load_lane);
+                __half2 f[4];
+                frags(Vv, f);
+                dot(kt, f);
+                tp += tile_stride;
+            }
+        }
+    } else {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        const int kp   = p >> 1;
+        const int kq   = q >> 1;
+        const int pairs = kWords >> 1;
+        auto frags = [&](uint2 v, __half2 (&f)[4]) {
+            uint2 av, bv;
+            shfl_tile_window(v, kp, kq, av, bv);
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            u32 fw[3];
+            dword_field_words(w0, w1, w2, qsh, fw);
+            dword_field_frags<bits, 2>(fw, f);
+        };
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = tile_pair_load(src, lane, pairs);
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd   = (D + d) <= lim ? (D + d) : lim;
+                const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
+                const uint2 Vn = tile_pair_load(src, lane, pairs);
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt + d, f);
+                V[d] = Vn;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; kt < kt_end; ++kt) {
+            const uint2 Vv = tile_pair_load(tp, lane, pairs);
+            __half2 f[4];
+            frags(Vv, f);
+            dot(kt, f);
+            tp += tile_stride;
+        }
     }
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
@@ -5805,17 +6295,17 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
             ++g_gemv_pair_launches;
             if (ctas2 <= kGemvDeepMaxCtas) {
                 gemv_pair_kernel<bits, 4, 2><<<grid2, kGemvWarps * 32, 0, stream>>>(
-                    xr, w.trellis, part, w.k, w.n, per);
+                    xr, w.trellis, part, w.k, w.n, per, dense_fast_enabled());
             } else {
                 gemv_pair_kernel<bits, 3, 2><<<grid2, kGemvWarps * 32, 0, stream>>>(
-                    xr, w.trellis, part, w.k, w.n, per);
+                    xr, w.trellis, part, w.k, w.n, per, dense_fast_enabled());
             }
             return;
         }
 #define QWR_EXL3_GEMV_ROWS2(Tok)                                                                 \
     if (fast_reader) {                                                                           \
         gemv_rows_kernel<bits, Tok, false, 2><<<grid2, kGemvWarps * 32, 0, stream>>>(            \
-            xr, w.trellis, part, w.k, w.n, per);                                                 \
+            xr, w.trellis, part, w.k, w.n, per, dense_fast_enabled());                            \
         return;                                                                                  \
     }
         switch (tokens) {
@@ -5874,14 +6364,14 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
         if constexpr (bits == 6 || bits == 8) {                                               \
             if (c14_dense_shfl_enabled() || w18_head_mode() == 1) {                           \
                 gemv_rows_kernel<bits, Tok, true><<<grid, kGemvWarps * 32, 0, stream>>>(      \
-                    xr, w.trellis, part, w.k, w.n, per);                                      \
+                    xr, w.trellis, part, w.k, w.n, per, false);                                \
             } else {                                                                          \
                 gemv_rows_kernel<bits, Tok, false><<<grid, kGemvWarps * 32, 0, stream>>>(     \
-                    xr, w.trellis, part, w.k, w.n, per);                                      \
+                    xr, w.trellis, part, w.k, w.n, per, false);                                \
             }                                                                                 \
         } else {                                                                              \
             gemv_rows_kernel<bits, Tok, false><<<grid, kGemvWarps * 32, 0, stream>>>(         \
-                xr, w.trellis, part, w.k, w.n, per);                                          \
+                xr, w.trellis, part, w.k, w.n, per, false);                                    \
         }                                                                                     \
     } while (0)
     static const bool gr_wide = [] {
@@ -5907,11 +6397,11 @@ void launch_gemv(const std::uint16_t* xr, std::int32_t tokens, const Exl3Weight&
         if (pair_decode_enabled() && deep) {
             ++g_gemv_pair_launches;
             gemv_pair_kernel<bits, 4><<<grid, kGemvWarps * 32, 0, stream>>>(
-                xr, w.trellis, part, w.k, w.n, per);
+                xr, w.trellis, part, w.k, w.n, per, false);
         } else if (pair_decode_enabled()) {
             ++g_gemv_pair_launches;
             gemv_pair_kernel<bits, 3><<<grid, kGemvWarps * 32, 0, stream>>>(
-                xr, w.trellis, part, w.k, w.n, per);
+                xr, w.trellis, part, w.k, w.n, per, false);
         } else if (deep) {
             ++g_gemv_deep_launches;
             if (rail_mixbase_enabled()) {
@@ -5975,6 +6465,7 @@ void launch_gemv_sup(const Bf16* x, std::int32_t tokens, const Exl3Weight& w, fl
     const int slices = slices_override > 0 ? slices_override : gemv_slices(w.n, w.k);
     constexpr int kCols = kSupWarps * 16;   // 32 output columns per workgroup
     const dim3 grid(static_cast<unsigned>(w.n / kCols), static_cast<unsigned>(slices));
+    const bool use_tri = CB == 2 && dense_fast_enabled();
     const bool use_shfl = CB == 1 && (bits == 6 || bits == 8) &&
                           (c14_dense_shfl_enabled() || w18_head_mode() == 1);
 #define QWR_SUP_LAUNCH(Tok)                                                                    \
@@ -5982,14 +6473,14 @@ void launch_gemv_sup(const Bf16* x, std::int32_t tokens, const Exl3Weight& w, fl
         if constexpr (CB == 1 && (bits == 6 || bits == 8)) {                                   \
             if (use_shfl) {                                                                    \
                 gemv_sup_kernel<bits, Tok, MaxChunks, true, CB><<<grid, kSupThreads, 0, stream>>>( \
-                    x, w.suh, w.trellis, part, w.k, w.n, per);                                 \
+                    x, w.suh, w.trellis, part, w.k, w.n, per, use_tri);                                 \
             } else {                                                                           \
                 gemv_sup_kernel<bits, Tok, MaxChunks, false, CB><<<grid, kSupThreads, 0, stream>>>( \
-                    x, w.suh, w.trellis, part, w.k, w.n, per);                                 \
+                    x, w.suh, w.trellis, part, w.k, w.n, per, use_tri);                                 \
             }                                                                                  \
         } else {                                                                               \
             gemv_sup_kernel<bits, Tok, MaxChunks, false, CB><<<grid, kSupThreads, 0, stream>>>(    \
-                x, w.suh, w.trellis, part, w.k, w.n, per);                                     \
+                x, w.suh, w.trellis, part, w.k, w.n, per, use_tri);                                     \
         }                                                                                      \
     } while (0)
     switch (tokens) {
@@ -6651,7 +7142,7 @@ template <int Tokens>
 __global__ __launch_bounds__(256) void gemv_rows_had_s8_cb2_kernel(
     const std::uint16_t* __restrict__ xr, const std::uint16_t* __restrict__ trellis,
     const __half* __restrict__ svh, std::int32_t k, std::int32_t n, float* __restrict__ part,
-    LinearEpilogueParams ep) {
+    LinearEpilogueParams ep, bool tri = false) {
     static_assert(Tokens >= 2 && Tokens <= 6);
     constexpr int bits = 5;
     constexpr int kWords = 8 * bits;
@@ -6692,55 +7183,123 @@ __global__ __launch_bounds__(256) void gemv_rows_had_s8_cb2_kernel(
     const std::size_t tile_stride = static_cast<std::size_t>(ntiles) * kWords;
     const u32* tile0 = tbase + (static_cast<std::size_t>(kt_begin) * ntiles + ntile) * kWords;
     const u32* last = tile0 + static_cast<std::size_t>(kt_per - 1) * tile_stride;
-    const int at = lane * 8 * bits + bits - 16;
-    const int r0 = at >> 5;
-    const int o0 = at & 31;
-    int p = r0 & ~1;
-    if (p < 0) p += kWords;
-    int q = p + 2;
-    if (q >= kWords) q -= kWords;
-    const bool odd = (r0 & 1) != 0;
-    const int qsh = 80 - o0 - 7 * bits;
-    const int kp = p >> 1, kq = q >> 1, pairs = kWords >> 1;
-    auto frags = [&](uint2 v, __half2 (&f)[4]) {
-        uint2 av, bv;
-        shfl_tile_window(v, kp, kq, av, bv);
-        const u32 w0 = odd ? av.y : av.x;
-        const u32 w1 = odd ? bv.x : av.y;
-        const u32 w2 = odd ? bv.y : bv.x;
-        u32 fw[3];
-        dword_field_words(w0, w1, w2, qsh, fw);
-        dword_field_frags<bits, 2>(fw, f);
-    };
     const u32* tp = tile0;
     uint2 V[D];
-#pragma unroll
-    for (int d = 0; d < D; ++d) {
-        const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
-        if (src > last) src = last;
-        V[d] = tile_pair_load(src, lane, pairs);
-    }
-    int kt = kt_begin;
-    for (; kt + D <= kt_end; kt += D) {
-        const int lim = kt_end - 1 - kt;
+    if (tri) {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh  = 80 - o0 - 7 * bits;
+        const int kp   = p >> 1;
+        const int kq   = q >> 1;
+        const int pairs = kWords >> 1;
+        const int load_lane = lane < pairs ? lane : 0;
+        auto frags = [&](uint2 v, __half2 (&f)[4]) {
+            uint2 av, bv;
+            shfl_tile_window(v, kp, kq, av, bv);
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            field_frags_5_cb2(w0, w1, w2, qsh, f);
+        };
+        const u32* tp = tile0;
+        uint2 V[D];
 #pragma unroll
         for (int d = 0; d < D; ++d) {
-            const int pd = (D + d) <= lim ? (D + d) : lim;
-            const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
-            const uint2 Vn = tile_pair_load(src, lane, pairs);
-            __half2 f[4];
-            frags(V[d], f);
-            dot(kt + d, f);
-            V[d] = Vn;
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
         }
-        tp += static_cast<std::size_t>(D) * tile_stride;
-    }
-    for (; kt < kt_end; ++kt) {
-        const uint2 Vv = tile_pair_load(tp, lane, pairs);
-        __half2 f[4];
-        frags(Vv, f);
-        dot(kt, f);
-        tp += tile_stride;
+        const std::size_t tri_strideD = static_cast<std::size_t>(D) * tile_stride;
+        std::size_t tri_pre[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) tri_pre[d] = static_cast<std::size_t>(D + d) * tile_stride;
+        int kt = kt_begin;
+        for (; kt + 2 * D <= kt_end; kt += D) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const u32* src = tp + tri_pre[d];
+                const uint2 Vn = *reinterpret_cast<const uint2*>(src + 2 * load_lane);
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt + d, f);
+                V[d] = Vn;
+            }
+            tp += tri_strideD;
+        }
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            if (kt < kt_end) {
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt, f);
+                ++kt;
+            }
+        }
+        if (kt < kt_end) {
+            tp += tri_strideD;
+            for (; kt < kt_end; ++kt) {
+                const uint2 Vv = *reinterpret_cast<const uint2*>(tp + 2 * load_lane);
+                __half2 f[4];
+                frags(Vv, f);
+                dot(kt, f);
+                tp += tile_stride;
+            }
+        }
+    } else {
+        const int at = lane * 8 * bits + bits - 16;
+        const int r0 = at >> 5;
+        const int o0 = at & 31;
+        int p = r0 & ~1;
+        if (p < 0) p += kWords;
+        int q = p + 2;
+        if (q >= kWords) q -= kWords;
+        const bool odd = (r0 & 1) != 0;
+        const int qsh = 80 - o0 - 7 * bits;
+        const int kp = p >> 1, kq = q >> 1, pairs = kWords >> 1;
+        auto frags = [&](uint2 v, __half2 (&f)[4]) {
+            uint2 av, bv;
+            shfl_tile_window(v, kp, kq, av, bv);
+            const u32 w0 = odd ? av.y : av.x;
+            const u32 w1 = odd ? bv.x : av.y;
+            const u32 w2 = odd ? bv.y : bv.x;
+            u32 fw[3];
+            dword_field_words(w0, w1, w2, qsh, fw);
+            dword_field_frags<bits, 2>(fw, f);
+        };
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+            if (src > last) src = last;
+            V[d] = tile_pair_load(src, lane, pairs);
+        }
+        int kt = kt_begin;
+        for (; kt + D <= kt_end; kt += D) {
+            const int lim = kt_end - 1 - kt;
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                const int pd = (D + d) <= lim ? (D + d) : lim;
+                const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
+                const uint2 Vn = tile_pair_load(src, lane, pairs);
+                __half2 f[4];
+                frags(V[d], f);
+                dot(kt + d, f);
+                V[d] = Vn;
+            }
+            tp += static_cast<std::size_t>(D) * tile_stride;
+        }
+        for (; kt < kt_end; ++kt) {
+            const uint2 Vv = tile_pair_load(tp, lane, pairs);
+            __half2 f[4];
+            frags(Vv, f);
+            dot(kt, f);
+            tp += tile_stride;
+        }
     }
     const std::size_t sstride = static_cast<std::size_t>(Tokens) * n;
 #pragma unroll
@@ -6800,7 +7359,7 @@ void exl3_dense_gemv_had8(const std::uint16_t* xr, std::int32_t tokens, const Ex
     const dim3 grid(static_cast<unsigned>(w.n / 128), 8u);
 #define QWR_DENSE_HAD8(Tok)                                                                   \
     gemv_rows_had_s8_cb2_kernel<Tok><<<grid, 256, 0, stream>>>(xr, w.trellis, w.svh, w.k,     \
-                                                               w.n, part, ep)
+                                                               w.n, part, ep, dense_fast_enabled())
     switch (tokens) {
     case 2: QWR_DENSE_HAD8(2); break;
     case 3: QWR_DENSE_HAD8(3); break;
@@ -7117,22 +7676,23 @@ std::int32_t launch_shared_sup6_impl(const Bf16* x, const Exl3Weight& gate, cons
                                      const Exl3SharedT1Workspace& ws, hipStream_t stream) {
     const int gu_per    = gemv_kt_per_slice(gate.n, gate.k);  // 16
     const int gu_slices = gemv_slices(gate.n, gate.k);        // 8
+    const bool use_tri  = CB == 2 && dense_fast_enabled();
     const dim3 gu_grid(static_cast<unsigned>(gate.n / (kSupWarps * 16)),
                        static_cast<unsigned>(gu_slices), 2u);
     if constexpr (bits == 6 || bits == 8) {
         if (c14_dense_shfl_enabled()) {
             gemv_sup_pair_kernel<bits, TN, true, CB><<<gu_grid, kSupThreads, 0, stream>>>(
                 x, gate.suh, up.suh, gate.trellis, up.trellis, ws.part_gu, gate.k, gate.n, gu_per,
-                gu_slices);
+                gu_slices, use_tri);
         } else {
             gemv_sup_pair_kernel<bits, TN, false, CB><<<gu_grid, kSupThreads, 0, stream>>>(
                 x, gate.suh, up.suh, gate.trellis, up.trellis, ws.part_gu, gate.k, gate.n, gu_per,
-                gu_slices);
+                gu_slices, use_tri);
         }
     } else {
         gemv_sup_pair_kernel<bits, TN, false, CB><<<gu_grid, kSupThreads, 0, stream>>>(
             x, gate.suh, up.suh, gate.trellis, up.trellis, ws.part_gu, gate.k, gate.n, gu_per,
-            gu_slices);
+            gu_slices, use_tri);
     }
     if (hipGetLastError() != hipSuccess) {
         throw std::runtime_error("exl3_shared_sup6_pre: gate||up launch failed");
@@ -7222,7 +7782,7 @@ void exl3_qsa_kv_cb2_sup(const Bf16* x, std::int32_t tokens, const Exl3Weight& w
                      static_cast<unsigned>(slices));
 #define QWR_QSA_KV_CB2_LAUNCH(Tok)                                                        \
     gemv_sup_kv_cb2_kernel<Tok><<<ggrid, kSupThreads, 0, stream>>>(                       \
-        x, wk, wv, part_k, part_v, per)
+        x, wk, wv, part_k, part_v, per, dense_fast_enabled())
     switch (tokens) {
     case 2: QWR_QSA_KV_CB2_LAUNCH(2); break;
     case 3: QWR_QSA_KV_CB2_LAUNCH(3); break;
@@ -7352,7 +7912,8 @@ void exl3_gdn_qkvz_cb2_pair(const Bf16* x, std::int32_t tokens, const Exl3Weight
 #define QWR_GDN_QKVZ_PAIR_LAUNCH(Tok)                                                        \
     gemv_rows_qkvz_had_pair_kernel<Tok><<<dim3(blocks, ygrid), 256, 0, stream>>>(           \
         xr_a, xr_b, wqkv.trellis, wqkv.svh, wz.trellis, wz.svh, wqkv.k, wqkv.n, wz.n, per_a, \
-        slices_a, per_b, slices_b, part_a, part_b, out_qkvz, out_ld, x, w_ab, out_ab)
+        slices_a, per_b, slices_b, part_a, part_b, out_qkvz, out_ld, x, w_ab, out_ab,           \
+        dense_fast_enabled())
     switch (tokens) {
     case 2: QWR_GDN_QKVZ_PAIR_LAUNCH(2); break;
     case 3: QWR_GDN_QKVZ_PAIR_LAUNCH(3); break;

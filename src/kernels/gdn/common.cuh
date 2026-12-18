@@ -43,6 +43,32 @@ inline bool mixer_enabled() {
     return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
 }
 
+// QWR_D18_GDN=1 (default OFF in this candidate; set in tools/moonshot_env.sh): GDN-only recurrent
+// and committed-fold scheduling. Exact per-column arithmetic and record layout are unchanged; the
+// switch selects the tree-parallel T=4 verify schedule, the one-warp-per-row small-T norm launch,
+// and contiguous persistent tree-fold scheduling. QWR_D18_GDN=0 keeps the historical path.
+inline bool d18_gdn_enabled() {
+    const char* value = std::getenv("QWR_D18_GDN");
+    return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
+}
+
+// QWR_D18_GDN_FOLD isolates the contiguous capped tree-fold schedule from the rest of the
+// QWR_D18_GDN experiment. When QWR_D18_GDN is unset (or empty), FOLD=1 enables only the fold
+// schedule and leaves verify/norm on the old path. Explicit FOLD=0 forces the original full-grid
+// fold even when QWR_D18_GDN=1. If QWR_D18_GDN is explicitly 0, the historical path stays off.
+inline bool d18_gdn_fold_enabled() {
+    const char* fold_value = std::getenv("QWR_D18_GDN_FOLD");
+    const char* mode_value = std::getenv("QWR_D18_GDN");
+    const bool mode_set    = mode_value != nullptr && mode_value[0] != '\0';
+    const bool mode_on     = mode_set && std::atoi(mode_value) != 0;
+    if (fold_value != nullptr && fold_value[0] != '\0') {
+        if (std::atoi(fold_value) == 0) return false;
+        if (mode_set) return mode_on;
+        return true;
+    }
+    return mode_on;
+}
+
 inline constexpr std::int32_t kStateDim      = gdn_dims::kHeadDim;   // 128 key columns
 inline constexpr std::int32_t kChunkSize     = gdn_dims::kChunk;     // 64
 inline constexpr std::int32_t kQkHeadCount   = gdn_dims::kQkHeads;   // 16

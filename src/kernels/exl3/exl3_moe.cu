@@ -7113,17 +7113,20 @@ __device__ __forceinline__ std::uint32_t shv_pack2(std::uint16_t lo, std::uint16
 // Acceptance vs the per-token/slow path is the usual verify tolerance: rel_rms <= 1e-3 for act,
 // yrot and X (per-row bound 1e-2), matching the mcg verify WMMA path; over many layers the fp32
 // regroup can still flip occasional bf16 roundings and diverge from the scalar reference.
-template <int Bits, bool Half, bool SharedFuse = false, bool Direct = false>
-__global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
+template <int Bits, bool Half, bool SharedFuse = false, bool Direct = false,
+          bool SplitProj = false>
+__global__ __launch_bounds__((SplitProj ? (kThreads * 2) : kThreads), (SplitProj ? 2 : 0))
+void up_verify_wmma_kernel(
     const std::uint16_t* __restrict__ xr, const Exl3Experts ex,
     const std::int32_t* __restrict__ uniq, const std::uint64_t* __restrict__ uniq_mask,
     const std::int32_t* __restrict__ uniq_n, std::int32_t nslots, std::uint16_t* __restrict__ act,
     std::int32_t layout, const Bf16* __restrict__ sh_x, Exl3Weight sh_gate, Exl3Weight sh_up,
     float* __restrict__ sh_part_gu, std::uint32_t* __restrict__ sh_ctr,
     Bf16* __restrict__ sh_act, std::uint16_t* __restrict__ xr_dn) {
+    constexpr int kStageWarps = SplitProj ? (kWarps * 2) : kWarps;
     struct KStage {
         __half sA[2][kVerifyRows][kVerifyPitch];
-        __half sB[kWarps][16][kVerifySb];
+        __half sB[kStageWarps][16][kVerifySb];
         std::int32_t sSlot[kVerifyRows];
         std::int32_t sRows;
     };
@@ -7193,6 +7196,7 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
             }
             __syncthreads();
 
+            if (!SplitProj || warp < kWarps) {
             float acc[kTokens][2];
 #pragma unroll
             for (int t = 0; t < kTokens; ++t) acc[t][0] = acc[t][1] = 0.0f;
@@ -7237,37 +7241,50 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
                 shv_dword_field_frags<5, 2>(fw, f);
             };
             const u32* tp = tile0;
-            uint2 A[2], B[2];
-#pragma unroll
-            for (int d = 0; d < 2; ++d) {
-                const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
-                if (src > last) src = last;
-                load(src, A[d], B[d]);
-            }
-            int ktl = 0;
-            for (; ktl + 2 <= avail; ktl += 2) {
-                const int lim = avail - 1 - ktl;
+            if constexpr (SplitProj) {
+                // Single-buffered shared decode keeps the 16-warp kernel's VGPR count low enough
+                // for 2 CTAs/CU; ktl/fragment/token order and fdot2 chain are unchanged.
+                for (int ktl = 0; ktl < avail; ++ktl) {
+                    uint2 Av, Bv;
+                    load(tp, Av, Bv);
+                    __half2 f[4];
+                    frags(Av, Bv, f);
+                    dot(ktl, f);
+                    tp += tile_stride;
+                }
+            } else {
+                uint2 A[2], B[2];
 #pragma unroll
                 for (int d = 0; d < 2; ++d) {
-                    const int pd = (2 + d) <= lim ? (2 + d) : lim;
-                    const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
-                    uint2 An, Bn;
-                    load(src, An, Bn);
-                    __half2 f[4];
-                    frags(A[d], B[d], f);
-                    dot(ktl + d, f);
-                    A[d] = An;
-                    B[d] = Bn;
+                    const u32* src = tp + static_cast<std::size_t>(d) * tile_stride;
+                    if (src > last) src = last;
+                    load(src, A[d], B[d]);
                 }
-                tp += static_cast<std::size_t>(2) * tile_stride;
-            }
-            for (; ktl < avail; ++ktl) {
-                uint2 Av, Bv;
-                load(tp, Av, Bv);
-                __half2 f[4];
-                frags(Av, Bv, f);
-                dot(ktl, f);
-                tp += tile_stride;
+                int ktl = 0;
+                for (; ktl + 2 <= avail; ktl += 2) {
+                    const int lim = avail - 1 - ktl;
+#pragma unroll
+                    for (int d = 0; d < 2; ++d) {
+                        const int pd = (2 + d) <= lim ? (2 + d) : lim;
+                        const u32* src = tp + static_cast<std::size_t>(pd) * tile_stride;
+                        uint2 An, Bn;
+                        load(src, An, Bn);
+                        __half2 f[4];
+                        frags(A[d], B[d], f);
+                        dot(ktl + d, f);
+                        A[d] = An;
+                        B[d] = Bn;
+                    }
+                    tp += static_cast<std::size_t>(2) * tile_stride;
+                }
+                for (; ktl < avail; ++ktl) {
+                    uint2 Av, Bv;
+                    load(tp, Av, Bv);
+                    __half2 f[4];
+                    frags(Av, Bv, f);
+                    dot(ktl, f);
+                    tp += tile_stride;
+                }
             }
 #pragma unroll
             for (int t = 0; t < kTokens; ++t) {
@@ -7288,6 +7305,7 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
                     dst[8]     = acc[t][1];
                 }
             }
+            }
             __threadfence();
             __syncthreads();
             if (threadIdx.x == 0) {
@@ -7300,6 +7318,7 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
             if (!s_sh_win) return;
             __threadfence();
             {
+                if (!SplitProj || warp < kWarps) {
                 const int row     = warp & 3;
                 const bool is_up  = warp >= 4;
                 const float* pbase = is_up ? (sh_part_gu + plane) : sh_part_gu;
@@ -7326,6 +7345,7 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
                 } else {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) sm.she.g[row][lane * 4 + i] = y[i];
+                }
                 }
                 __syncthreads();
                 if (warp < 4) {
@@ -7354,11 +7374,13 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
     const int ntiles   = ex.gate.n >> 4;    // 32 n-tiles per projection
     const int kt_total = k / 16;            // 128
     const int kb_total = kt_total / 8;      // 16 blocks of 128 k
-    const int ntile    = (col0 >> 4) + warp;
+    const int proj     = SplitProj ? (warp >> 3) : 0;       // SplitProj: 0 gate, 1 up
+    const int nt_warp  = SplitProj ? (warp & 7) : warp;     // 16-col tile within this 128-col block
+    const int ntile    = (col0 >> 4) + nt_warp;
     const bool strip   = layout == kExl3TrellisLayoutStrip;
     constexpr int kWords = kTileWords_v<Bits, Half>;
     const int tadv = (strip ? kExl3TrellisStripTiles : ntiles) * kWords;
-    const int toff = (strip ? (col0 >> 7) * kt_total * kExl3TrellisStripTiles + warp : ntile) * kWords;
+    const int toff = (strip ? (col0 >> 7) * kt_total * kExl3TrellisStripTiles + nt_warp : ntile) * kWords;
     const __half* xg = reinterpret_cast<const __half*>(xr);
     const __half* xu = xg + static_cast<std::size_t>(nslots + 1) * k;
     const u32* tgw = reinterpret_cast<const u32*>(
@@ -7385,12 +7407,23 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
 
     wmma::FragmentC acc_g{};
     wmma::FragmentC acc_u{};
+    const u32* tw = SplitProj ? (proj ? tuw : tgw) : nullptr;
 
     // Two tiles in flight per projection, same ping-pong schedule as the mcg verify kernel.
     const std::size_t d1 = static_cast<std::size_t>(tadv);
     uint2 cgp{}, cup{}, dgp{}, dup{};
     u32 cg0 = 0, cg1 = 0, cu0 = 0, cu1 = 0, dg0 = 0, dg1 = 0, du0 = 0, du1 = 0;
-    if constexpr (!Direct) {
+    const u32* q0 = nullptr;
+    const u32* q1 = nullptr;
+    if constexpr (SplitProj) {
+        // Rolling direct loads (two 64-bit pointers advanced by tadv) avoid the per-tile
+        // shuffle/select stream while keeping address state well below the old two-projection
+        // kernel's footprint (same values, same kt/prefetch order).
+        cg0 = tw[i0]; cg1 = tw[i1];
+        dg0 = tw[d1 + i0]; dg1 = tw[d1 + i1];
+        q0 = tw + i0 + 2 * d1;
+        q1 = tw + i1 + 2 * d1;
+    } else if constexpr (!Direct) {
         cgp = verify_tile_pair<Bits, Half>(tgw, lane);
         cup = verify_tile_pair<Bits, Half>(tuw, lane);
         dgp = verify_tile_pair<Bits, Half>(tgw + d1, lane);
@@ -7411,6 +7444,29 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
         }
         __syncthreads();
 
+        if constexpr (SplitProj) {
+#pragma unroll 1
+            for (int kk = 0; kk < 8; kk += 2) {
+                __half2 fg[4];
+                const bool last_pair = (kb == kb_total - 1 && kk == 6);
+                lane_frags<Bits, Half>(cg0, cg1, sh, fg);
+                if (!last_pair) {
+                    cg0 = *q0;
+                    cg1 = *q1;
+                    q0 += d1;
+                    q1 += d1;
+                }
+                verify_mma1(fg, &sB[warp][0][0], &sA[proj][0][kk * 16], acc_g, g, a);
+                lane_frags<Bits, Half>(dg0, dg1, sh, fg);
+                if (!last_pair) {
+                    dg0 = *q0;
+                    dg1 = *q1;
+                    q0 += d1;
+                    q1 += d1;
+                }
+                verify_mma1(fg, &sB[warp][0][0], &sA[proj][0][(kk + 1) * 16], acc_g, g, a);
+            }
+        } else {
 #pragma unroll
         for (int kk = 0; kk < 8; kk += 2) {
             __half2 fg[4], fu[4];
@@ -7451,24 +7507,36 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
                     du0 = tuw[noff + i0]; du1 = tuw[noff + i1];
                 }
             }
-            verify_mma2(fg, fu, &sB[warp][0][0], &sA[0][0][(kk + 1) * 16], &sA[1][0][(kk + 1) * 16],
+            verify_mma2(fg, fu, &sB[warp][0][0],
+                        &sA[0][0][(kk + 1) * 16], &sA[1][0][(kk + 1) * 16],
                         acc_g, acc_u, g, a);
+        }
         }
         __syncthreads();
     }
 
-    // sY aliases the k stage, mask list included: take the two slot ids this warp owns first.
-    const std::int32_t slot0 = sSlot[warp * 2];
-    const std::int32_t slot1 = sSlot[warp * 2 + 1];
+    // sY aliases the k stage, mask list included: take the slot ids this warp owns first.
+    std::int32_t slot0 = 0, slot1 = 0, slot_my = 0;
+    if constexpr (SplitProj) {
+        if (warp < kVerifyRows) slot_my = sSlot[warp];
+    } else {
+        slot0 = sSlot[warp * 2];
+        slot1 = sSlot[warp * 2 + 1];
+    }
     __syncthreads();
-    store_c_rows(&sY[0][0][warp * 16], 128, acc_g, lane, cnt);
-    store_c_rows(&sY[1][0][warp * 16], 128, acc_u, lane, cnt);
+    if constexpr (SplitProj) {
+        store_c_rows(&sY[proj][0][nt_warp * 16], 128, acc_g, lane, cnt);
+    } else {
+        store_c_rows(&sY[0][0][warp * 16], 128, acc_g, lane, cnt);
+        store_c_rows(&sY[1][0][warp * 16], 128, acc_u, lane, cnt);
+    }
     __syncthreads();
     const __half* svg = ex.gate.svh + static_cast<std::size_t>(e) * ex.gate_svh_stride + col0;
     const __half* svu = ex.up.svh + static_cast<std::size_t>(e) * ex.up_svh_stride + col0;
+    constexpr int kEpiRows = SplitProj ? 1 : 2;
 #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
-        const int r = warp * 2 + rr;
+    for (int rr = 0; rr < kEpiRows; ++rr) {
+        const int r = SplitProj ? warp : warp * 2 + rr;
         if (r >= cnt) continue;
         float vg[4], vu[4];
 #pragma unroll
@@ -7478,7 +7546,8 @@ __global__ __launch_bounds__(kThreads) void up_verify_wmma_kernel(
         }
         exl3::had128_wave_scaled(vg, lane);
         exl3::had128_wave_scaled(vu, lane);
-        const std::int32_t slot_id = (rr == 0 ? slot0 : slot1);
+        const std::int32_t slot_id =
+            SplitProj ? slot_my : (rr == 0 ? slot0 : slot1);
         std::uint16_t* row = act + static_cast<std::size_t>(slot_id) * ex.gate.n + col0;
         float vr[4];
 #pragma unroll
@@ -8075,10 +8144,30 @@ inline bool v2f_direct_enabled() {
     return env;
 }
 
+// QWR_D18_MOE=1: split the routed T=4 up-verify CTA into 16 warps (gate warps 0..7, up warps
+// 8..15) over the same 128-column block. Same per-column k/MMA accumulation order and epilogue;
+// the split doubles resident warps (occupancy headroom) and halves each warp's serial work.
+inline bool d18_moe_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("QWR_D18_MOE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return env;
+}
+
 template <int Bits, bool Half>
 void up_verify_launch(const Exl3Experts& ex, const Exl3MoeWorkspace& ws, std::int32_t nslots,
                       std::int32_t layout, hipStream_t stream, std::uint16_t* xr_dn = nullptr) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots));
+    if constexpr (Bits == 2 && Half) {
+        if (d18_moe_enabled()) {
+            up_verify_wmma_kernel<Bits, Half, false, false, true>
+                <<<g, kThreads * 2, 0, stream>>>(
+                    ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout,
+                    nullptr, Exl3Weight{}, Exl3Weight{}, nullptr, nullptr, nullptr, xr_dn);
+            return;
+        }
+    }
     if (v2f_direct_enabled()) {
         up_verify_wmma_kernel<Bits, Half, false, true><<<g, kThreads, 0, stream>>>(
             ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout, nullptr,
@@ -8096,6 +8185,15 @@ void up_verify_launch_shared(const Exl3Experts& ex, const Exl3MoeWorkspace& ws,
                              const Exl3SharedVerifyArgs& sv, hipStream_t stream,
                              std::uint16_t* xr_dn = nullptr) {
     const dim3 g(kUpTiles, static_cast<unsigned>(nslots + 16));
+    if constexpr (Bits == 2 && Half) {
+        if (d18_moe_enabled()) {
+            up_verify_wmma_kernel<Bits, Half, true, false, true>
+                <<<g, kThreads * 2, 0, stream>>>(
+                    ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout, x,
+                    sv.gate, sv.up, sv.ws.part_gu, sv.ws.ctr, sv.act, xr_dn);
+            return;
+        }
+    }
     if (v2f_direct_enabled()) {
         up_verify_wmma_kernel<Bits, Half, true, true><<<g, kThreads, 0, stream>>>(
             ws.xr, ex, ws.uniq, ws.uniq_mask, ws.uniq_n, nslots, ws.act, layout, x, sv.gate,

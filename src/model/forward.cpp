@@ -1,5 +1,6 @@
 #include "model/forward.h"
 
+#include "core/d18_stack.h"
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/dflash/dflash.h"
@@ -71,6 +72,14 @@ QWeight bf16_weight(const Bf16View& v, std::int32_t n, std::int32_t k) {
                    reinterpret_cast<const Bf16*>(v.data)};
 }
 
+// All tokens of this batch are in the dense QSA regime (nb <= kIdxTopBlocks): the selected-block
+// list is never read, so the indexer score/select passes can be skipped and indexer_prepare only
+// needs to maintain the pooled block keys and raw-key ring.
+inline bool qsa_all_dense_pos(std::int32_t max_position) {
+    return d18_qsa_enabled() && max_position >= 0 &&
+           (max_position + 1) / dims::kIndexerBlock <= dims::kIndexerTopBlocks;
+}
+
 // QWR_ROUTER_WIDE: use the wide-request, exact-order router GEMV (F32 or BF16 weights).
 // QWR_ROUTER_BF16: store the router as the checkpoint's BF16 bytes and pair it with the wide
 // kernel by default. An explicit QWR_ROUTER_WIDE=0 keeps the generic lane-strided kernel (that is
@@ -83,6 +92,35 @@ bool router_wide_enabled() {
         return b != nullptr && std::atoi(b) != 0;
     }();
     return wide;
+}
+
+bool va_resident_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_VA_RESIDENT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+bool va_vram_cut_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("QWR_W12_OV2_VRAM_CUT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+// Pre-created cross-stream events for QWR_VA_RESIDENT PLE setup overlap (never create an event
+// inside a captured body). Static like the diagnostic event arrays below; one runner per process.
+struct PleOverlapEvents {
+    hipEvent_t fork = nullptr;
+    hipEvent_t join = nullptr;
+    PleOverlapEvents() {
+        check(hipEventCreateWithFlags(&fork, hipEventDisableTiming), "ple fork");
+        check(hipEventCreateWithFlags(&join, hipEventDisableTiming), "ple join");
+    }
+};
+PleOverlapEvents& ple_overlap_events() {
+    static PleOverlapEvents events;
+    return events;
 }
 
 // QWR_DEBUG_GR=1 prints the RMS of the gated-residual intermediates (kept in the tree because it
@@ -129,6 +167,7 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
         check(hipEventCreateWithFlags(&bg_fork_, hipEventDisableTiming), "bg fork");
         check(hipEventCreateWithFlags(&bg_join_, hipEventDisableTiming), "bg join");
     }
+    if (va_resident_enabled() && ctx_.aux_stream) (void)ple_overlap_events();
 }
 Forward::~Forward() {
     if (bg_fork_) (void)hipEventDestroy(bg_fork_);
@@ -1036,6 +1075,7 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
     // Q4_0 the values straight into the paged cache. No packed qkv buffer is materialized; the
     // attention gate is read from ws.q_stage (ld 8192) instead.
     const bool tree4 = (io.T == 4 || io.T == 6) && step_tree4_verify();
+    const bool dense_all = T <= 16 && qsa_all_dense_pos(io.last_position);
     if (tree4) {
         // QWR_SUP7_TREE4_FAST=1: pass tree4=true directly to qsa_qk_norm_rope_kv_append_split so
         // staged sibling rows go straight to k_tree/v_tree on the first pass.
@@ -1050,32 +1090,54 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         const bool w20_qsa6  = T == 6 && k::w20_qsa6_enabled();
         const bool w20_ctx   = T == 6 && k::w20_ctx_enabled();
         const bool tree_stage = tree4_fast || w20_qsa6;
-        k::qsa_qk_norm_rope_kv_append_split(
-            st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
-            ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
-            io.positions, T, ws.q, ws.k, s, tree_stage);
+        const std::int32_t chain_rows = (T == 6) ? 4 : 3;
+        const bool stage = T == 4 && k::indexer_tree4_enabled();
+        const bool dense_fuse = dense_all && !stage;
+        if (dense_fuse) {
+            k::qsa_qk_norm_rope_kv_append_split_dense(
+                st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k,
+                dims::kQsaKvHeads * dims::kQsaHeadDim, ws.attn,
+                dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data, io.positions,
+                T, ws.q, ws.k, s, tree_stage, ws.idx, w.idx_k_norm.data, st.ring, st.block_keys,
+                chain_rows);
+        } else {
+            k::qsa_qk_norm_rope_kv_append_split(
+                st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k,
+                dims::kQsaKvHeads * dims::kQsaHeadDim, ws.attn,
+                dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data, io.positions,
+                T, ws.q, ws.k, s, tree_stage);
+        }
         if (!tree_stage) {
             k::qsa_kv_append(st.kv, ws.k, ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim,
                              io.positions, T, s, true);
         }
         mark(5);
-        const std::int32_t chain_rows = (T == 6) ? 4 : 3;
-        const bool stage = T == 4 && k::indexer_tree4_enabled();
-        if (stage) {
-            k::indexer_prepare_tree4(ws.idx, io.positions, w.idx_q_norm.data, w.idx_k_norm.data,
-                                     st.ring, st.block_keys, ws.q_idx, s);
-        } else {
-            k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
-                               st.ring, st.block_keys, ws.q_idx, s);
-            if (!w20_qsa6 && !w20_ctx) {
-                step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
-                if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+        if (!dense_fuse) {
+            if (stage) {
+                k::indexer_prepare_tree4(ws.idx, io.positions, w.idx_q_norm.data,
+                                         w.idx_k_norm.data, st.ring, st.block_keys, ws.q_idx, s);
+            } else if (dense_all) {
+                k::indexer_prepare_dense(ws.idx, io.positions, chain_rows, w.idx_k_norm.data,
+                                         st.ring, st.block_keys, s);
+            } else if (T == 4 && d18_qsa_enabled()) {
+                k::indexer_prepare_tree4_alias(ws.idx, io.positions, w.idx_q_norm.data,
+                                               w.idx_k_norm.data, st.ring, st.block_keys, ws.q_idx,
+                                               s);
+            } else {
+                k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data,
+                                   w.idx_k_norm.data, st.ring, st.block_keys, ws.q_idx, s);
+                if (!w20_qsa6 && !w20_ctx) {
+                    step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
+                    if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+                }
             }
         }
         mark(6);
-        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                              ws.score_ws_bytes, ws.selected, ws.counts, s, stage ? st.ring : nullptr,
-                              w20_qsa6, w20_ctx);
+        if (!dense_all) {
+            k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks,
+                                  ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, s,
+                                  stage ? st.ring : nullptr, w20_qsa6, w20_ctx);
+        }
         mark(7);
         k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T,
                          ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows, true);
@@ -1090,16 +1152,28 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         report();
         return;
     }
-    k::qsa_qk_norm_rope_kv_append_split(
-        st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
-        ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
-        io.positions, T, ws.q, ws.k, s);
+    if (dense_all) {
+        k::qsa_qk_norm_rope_kv_append_split_dense(
+            st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
+            ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
+            io.positions, T, ws.q, ws.k, s, false, ws.idx, w.idx_k_norm.data, st.ring,
+            st.block_keys, T);
+    } else {
+        k::qsa_qk_norm_rope_kv_append_split(
+            st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
+            ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
+            io.positions, T, ws.q, ws.k, s);
+    }
     mark(5);
-    k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                       st.block_keys, ws.q_idx, s);
+    if (!dense_all) {
+        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
+                           st.block_keys, ws.q_idx, s);
+    }
     mark(6);
-    k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                          ws.score_ws_bytes, ws.selected, ws.counts, s);
+    if (!dense_all) {
+        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
+                              ws.score_ws_bytes, ws.selected, ws.counts, s);
+    }
     mark(7);
     k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
                      ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows);
@@ -1560,27 +1634,46 @@ void Forward::mtp_attn_prep(const Exl3MtpWeights& m, const StepIo& io, hipStream
         return v != nullptr && std::atoi(v) != 0;
     }();
     const bool tree_stage = tree4 && (tree4_fast || (T == 6 && k::w20_qsa6_enabled()));
-    k::qsa_qk_norm_rope_kv_append_split(
-        st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
-        ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
-        io.positions, T, ws.q, ws.k, s, tree_stage);
-    if (tree4) {
-        if (!tree_stage) {
-            k::qsa_kv_append(st.kv, ws.k, ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim,
-                             io.positions, T, s, true);
-        }
-        const std::int32_t chain_rows = (T == 6) ? 4 : 3;
-        const bool stage = T == 4 && k::indexer_tree4_enabled();
-        if (stage) {
-            k::indexer_prepare_tree4(ws.idx, io.positions, w.idx_q_norm.data, w.idx_k_norm.data,
-                                     st.ring, st.block_keys, ws.q_idx, s);
-        } else {
-            k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data, w.idx_k_norm.data,
-                               st.ring, st.block_keys, ws.q_idx, s);
-            step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
-            if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
-        }
+    const bool dense_all  = T <= 16 && qsa_all_dense_pos(io.last_position);
+    const std::int32_t chain_rows = (T == 6) ? 4 : 3;
+    const bool stage = T == 4 && k::indexer_tree4_enabled();
+    const bool dense_fuse = dense_all && !(tree4 && stage);
+    if (dense_fuse) {
+        k::qsa_qk_norm_rope_kv_append_split_dense(
+            st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
+            ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
+            io.positions, T, ws.q, ws.k, s, tree_stage, ws.idx, w.idx_k_norm.data, st.ring,
+            st.block_keys, tree4 ? chain_rows : T);
     } else {
+        k::qsa_qk_norm_rope_kv_append_split(
+            st.kv, ws.q_stage, dims::kQsaQProjRows, ws.k, dims::kQsaKvHeads * dims::kQsaHeadDim,
+            ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, w.q_norm.data, w.k_norm.data,
+            io.positions, T, ws.q, ws.k, s, tree_stage);
+    }
+    if (tree4 && !tree_stage) {
+        k::qsa_kv_append(st.kv, ws.k, ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim, io.positions,
+                         T, s, true);
+    }
+    if (tree4) {
+        if (!dense_fuse) {
+            if (stage) {
+                k::indexer_prepare_tree4(ws.idx, io.positions, w.idx_q_norm.data,
+                                         w.idx_k_norm.data, st.ring, st.block_keys, ws.q_idx, s);
+            } else if (dense_all) {
+                k::indexer_prepare_dense(ws.idx, io.positions, chain_rows, w.idx_k_norm.data,
+                                         st.ring, st.block_keys, s);
+            } else if (T == 4 && d18_qsa_enabled()) {
+                k::indexer_prepare_tree4_alias(ws.idx, io.positions, w.idx_q_norm.data,
+                                               w.idx_k_norm.data, st.ring, st.block_keys, ws.q_idx,
+                                               s);
+            } else {
+                k::indexer_prepare(ws.idx, io.positions, chain_rows, w.idx_q_norm.data,
+                                   w.idx_k_norm.data, st.ring, st.block_keys, ws.q_idx, s);
+                step_tree4_mirror_idx_row(ws.q_idx, 1, chain_rows, s);
+                if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
+            }
+        }
+    } else if (!dense_fuse) {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
                            st.block_keys, ws.q_idx, s);
     }
@@ -1604,8 +1697,10 @@ void Forward::mtp_layer_finish_single(const Exl3MtpWeights& m, float* x_inout, c
     const Exl3QsaWeights& w = m.layer.attn;
     const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
     const std::int32_t max_blocks = ctx_.state->max_blocks();
-    k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, 1, max_blocks, ws.score_ws,
-                          ws.score_ws_bytes, ws.selected, ws.counts, s);
+    if (!qsa_all_dense_pos(io.last_position)) {
+        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, 1, max_blocks, ws.score_ws,
+                              ws.score_ws_bytes, ws.selected, ws.counts, s);
+    }
     k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, 1,
                      ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows);
     exl3_linear(w.o, ws.attn, 1, k::linear_gr_write(x_inout, ws.inj), s);
@@ -1635,6 +1730,36 @@ void Forward::mtp_final_mixer(const Exl3MtpWeights& m, const float* X, std::int3
 void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool capture_dflash) {
     Workspace& ws = *ctx_.ws;
     const Exl3LayerWeights& L = ctx_.exl3->layer(l);
+    // QWR_VA_RESIDENT=1: the PLE dequant + dense-F16 key/value projections only read the PLE rows
+    // and their dedicated E/K/V buffers (dense F16 linear_q needs no ws.linear_ws), so they are
+    // independent of layer 0 and can run on the aux stream while layer 0 executes on `s`. ple_mix
+    // still runs at kPleLayer after layer 0's X result and the setup event are both ready. Skip
+    // when the VRAM-cut arena aliases E/K/V with layer-0 scratch or on the prefill/profile paths.
+    const bool ple_overlap =
+        va_resident_enabled() && !va_vram_cut_enabled() && dims::kPleLayer == 1 &&
+        ctx_.exl3 != nullptr && ctx_.exl3->ple().present && ctx_.exl3->ple().dense_f16 &&
+        ctx_.ple_rows != nullptr && io.pass != Pass::Prefill && io.T >= 1 &&
+        io.T <= dims::kMaxStepTokens && ctx_.aux_stream != nullptr && ctx_.aux_stream != s &&
+        std::getenv("QWR_PLE_PROFILE") == nullptr;
+    if (ple_overlap && l == 0) {
+        const Exl3PleWeights& pw = ctx_.exl3->ple();
+        auto& ev                  = ple_overlap_events();
+        const hipStream_t as      = ctx_.aux_stream;
+        check(hipEventRecord(ev.fork, s), "ple fork");
+        check(hipStreamWaitEvent(as, ev.fork, 0), "ple wait fork");
+        if (ctx_.ple_exl3_bias != nullptr) {
+            k::ple_dequant_exl3(ctx_.ple_rows, io.T, ctx_.ple_exl3_bias, ws.E, as);
+        } else {
+            k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, as);
+        }
+        const k::QWeight wk{pw.key_f16, k::GgmlType::F16, dims::kStreamHidden, dims::kHidden,
+                            static_cast<std::uint32_t>(dims::kHidden) * 2u};
+        const k::QWeight wv{pw.value_f16, k::GgmlType::F16, dims::kHidden, dims::kHidden,
+                            static_cast<std::uint32_t>(dims::kHidden) * 2u};
+        linear(wk, ws.E, io.T, k::linear_store_bf16(ws.K), as);
+        linear(wv, ws.E, io.T, k::linear_store_bf16(ws.V), as);
+        check(hipEventRecord(ev.join, as), "ple join");
+    }
     static const bool skip_gr   = std::getenv("QWR_SKIP_GR") != nullptr;
     static const bool skip_attn = std::getenv("QWR_SKIP_ATTN") != nullptr;
     static const bool skip_moe  = std::getenv("QWR_SKIP_MOE") != nullptr;
@@ -1682,7 +1807,20 @@ void Forward::exl3_layer(std::int32_t l, const StepIo& io, hipStream_t s, bool c
         const std::int32_t row_off = std::max<std::int32_t>(0, io.T - ws.dflash_max_ctx_rows);
         k::dflash_capture_tap(ws.X, io.T, row_off, dflash_slot, ws.dflash_feat, s);
     }
-    if (l == dims::kPleLayer) exl3_ple(io, s);
+    if (l == dims::kPleLayer) {
+        if (ple_overlap) {
+            check(hipStreamWaitEvent(s, ple_overlap_events().join, 0), "ple wait join");
+            const Exl3PleWeights& pw = ctx_.exl3->ple();
+            const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data,
+                                       ctx_.ple_conv_f32};
+            const bool tree4 = (io.T == 4 || io.T == 6) && step_tree4_verify();
+            k::ple_mix(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state(), ws.c_record, io.T,
+                       /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s,
+                       tree4);
+        } else {
+            exl3_ple(io, s);
+        }
+    }
     ev_rec(1);
     auto m0 = now();
     if (kProfile) check(hipStreamSynchronize(s), "profile sync");

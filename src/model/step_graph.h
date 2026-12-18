@@ -257,6 +257,9 @@ private:
     using StepGraphBanks =
         std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 4>;
     std::array<StepGraphBanks, kMaxLoopModes> graphs_{};
+    // Whether each captured graph was built in the dense-QSA regime (indexer score/select skipped).
+    std::array<std::array<std::array<std::uint8_t, kStepMaxTokens + 1>, 4>, kMaxLoopModes>
+        graph_dense_{};
     std::array<StepLoopMode, kMaxLoopModes> loop_modes_{};
     std::size_t loop_mode_count_ = 1;
     std::size_t active_loop_mode_ = 0;

@@ -206,6 +206,13 @@ void qsa_qk_norm_rope_kv_append_split(const QsaKvCache& cache, const qsa_bf16* q
                                       const float* k_norm, const std::int32_t* positions,
                                       std::int32_t tokens, qsa_bf16* q_out, qsa_bf16* k_out,
                                       hipStream_t stream, bool tree4 = false);
+// Dense-context fused variant: norm/RoPE/append plus the pooled block-key/ring update in one launch.
+void qsa_qk_norm_rope_kv_append_split_dense(
+    const QsaKvCache& cache, const qsa_bf16* q, std::int32_t q_ld, const qsa_bf16* k,
+    std::int32_t k_ld, const qsa_bf16* v, std::int32_t v_ld, const float* q_norm,
+    const float* k_norm, const std::int32_t* positions, std::int32_t tokens, qsa_bf16* q_out,
+    qsa_bf16* k_out, hipStream_t stream, bool tree4, const qsa_bf16* idx,
+    const float* idx_k_norm, qsa_bf16* ring, qsa_bf16* block_keys, std::int32_t idx_tokens);
 
 // Promotes the staged T = 4 tree row: when *branch_mode_dev == 1 the row staged at
 // cache.tree_position() (slot d0_b) is copied to position pos0_dev[0] + 1, i.e. the branch-b child
@@ -221,6 +228,9 @@ bool indexer_tree4_enabled();
 void indexer_prepare_tree4(const qsa_bf16* idx, const std::int32_t* positions,
                            const float* q_norm, const float* k_norm, qsa_bf16* ring,
                            qsa_bf16* block_keys, qsa_bf16* q_idx, hipStream_t stream);
+void indexer_prepare_tree4_alias(const qsa_bf16* idx, const std::int32_t* positions,
+                                 const float* q_norm, const float* k_norm, qsa_bf16* ring,
+                                 qsa_bf16* block_keys, qsa_bf16* q_idx, hipStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -242,6 +252,10 @@ void indexer_prepare_tree4(const qsa_bf16* idx, const std::int32_t* positions,
 void indexer_prepare(const qsa_bf16* idx, const std::int32_t* positions, std::int32_t tokens,
                      const float* q_norm, const float* k_norm, qsa_bf16* ring, qsa_bf16* block_keys,
                      qsa_bf16* q_idx, hipStream_t stream);
+// Dense-context form: maintains block_keys and the ring only (caller skips indexer_score_topk).
+void indexer_prepare_dense(const qsa_bf16* idx, const std::int32_t* positions, std::int32_t tokens,
+                           const float* k_norm, qsa_bf16* ring, qsa_bf16* block_keys,
+                           hipStream_t stream);
 
 // Rollback safety of a verify batch (see qsa/indexer.cu): a batch of T tokens at positions
 // p0..p0+T-1 may commit any n >= 1 of them and stay correct for every later batch when T <= 14,

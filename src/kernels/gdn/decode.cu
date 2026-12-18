@@ -797,8 +797,11 @@ void gdn_verify_fused(const hip_bfloat16* qkvz, const float* conv_w, const float
                 records.key, records.value, reinterpret_cast<uint2*>(records.gate), core, layer,
                 tokens);
         }
-    } else if (mixer && tree && tokens == 4) {
-        // QWR_W18_MIXER=1 (default OFF): tree-parallel T = 4 kernel on a flat, contiguous tile grid.
+    } else if ((mixer || gdn::d18_gdn_enabled()) && tree && tokens == 4) {
+        // QWR_W18_MIXER=1 / QWR_D18_GDN=1: tree-parallel T = 4 kernel on a flat, contiguous tile
+        // grid. Columns 1 and 3 fork from S1 in parallel, the four tree conv columns are formed
+        // without the serial rolling-window dependency, and adjacent CTAs stream contiguous 8 KiB
+        // state tiles. Every column keeps the exact expression order of the serial path.
         const dim3 flat_grid(gdn::kValueHeadCount * gdn::kStateTiles);
         gdn::gdn_verify_fused_kernel<false, true, true><<<flat_grid, block, 0, stream>>>(
             qkvz, conv_w, ab, ssm_a, dt_bias, pool.recurrent, pool.conv, control, records.conv,

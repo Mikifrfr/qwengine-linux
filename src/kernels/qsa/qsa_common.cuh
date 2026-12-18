@@ -101,10 +101,10 @@ __device__ __forceinline__ float2 rope_rotate_pair(float first, float second, fl
 // RMSNorm (eps 1e-6, FP32 effective multiplier) of one 256-wide row held as dims (lane + 32 r),
 // rounded to BF16, then NeoX RoPE of dims [0, 64): the pairs (i, i + 32) are (r = 0, r = 1) of the
 // same lane, so the rotation needs no shuffle.
-__device__ __forceinline__ void norm_rope_row_bf16(const hip_bfloat16* __restrict__ src,
-                                                   const float* __restrict__ weight,
-                                                   std::int32_t position,
-                                                   hip_bfloat16 (&out)[8], int lane) {
+__device__ __forceinline__ void norm_rope_row_bf16_rot(const hip_bfloat16* __restrict__ src,
+                                                       const float* __restrict__ weight,
+                                                       hip_bfloat16 (&out)[8], int lane,
+                                                       float sine, float cosine) {
     float values[8];
     float mult[8];
     float sum = 0.0f;
@@ -121,13 +121,20 @@ __device__ __forceinline__ void norm_rope_row_bf16(const hip_bfloat16* __restric
     for (int r = 0; r < 8; ++r) {
         values[r] = bf16_to_float(float_to_bf16(__fmul_rn(__fmul_rn(values[r], inv), mult[r])));
     }
-    float sine, cosine;
-    rope_sincos(position, lane, &sine, &cosine);
     const float2 rotated = rope_rotate_pair(values[0], values[1], cosine, sine);
 #pragma unroll
     for (int r = 0; r < 8; ++r) out[r] = float_to_bf16(values[r]);
     out[0] = float_to_bf16(rotated.x);
     out[1] = float_to_bf16(rotated.y);
+}
+
+__device__ __forceinline__ void norm_rope_row_bf16(const hip_bfloat16* __restrict__ src,
+                                                   const float* __restrict__ weight,
+                                                   std::int32_t position,
+                                                   hip_bfloat16 (&out)[8], int lane) {
+    float sine, cosine;
+    rope_sincos(position, lane, &sine, &cosine);
+    norm_rope_row_bf16_rot(src, weight, out, lane, sine, cosine);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -212,6 +219,102 @@ __device__ __forceinline__ void q4_0_dequant_block(const unsigned char* row, int
         const int packed = static_cast<int>(qs[j]);
         out[j]           = static_cast<float>((packed & 0x0f) - 8) * d;
         out[j + 16]      = static_cast<float>(((packed >> 4) & 0x0f) - 8) * d;
+    }
+}
+
+// RMSNorm (eps 1e-6, FP32 multiplier) of one 128-wide row held as dims (lane + 32 s), BF16 rounding,
+// then NeoX RoPE of dims [0, 64) (pairs (i, i + 32) == (s = 0, s = 1) of the same lane), BF16
+// rounding. The rotation is therefore lane-local: no shuffle is needed to find a partner.
+__device__ __forceinline__ void idx_norm_rope_row(float (&x)[4], const float* weight,
+                                                  std::int32_t position, int lane,
+                                                  hip_bfloat16 (&out)[4]) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) sum = __fmaf_rn(x[s], x[s], sum);
+    sum             = warp_sum(sum);
+    const float inv = rsqrtf(sum / static_cast<float>(kIdxDim) + kQsaNormEps);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        out[s] = float_to_bf16(x[s] * inv * weight[lane + 32 * s]);
+        x[s]   = bf16_to_float(out[s]);
+    }
+    float sine, cosine;
+    rope_sincos(position, lane, &sine, &cosine);
+    const float2 rotated = rope_rotate_pair(x[0], x[1], cosine, sine);
+    out[0]               = float_to_bf16(rotated.x);
+    out[1]               = float_to_bf16(rotated.y);
+}
+
+// Row `row` of the prepare work list: rows [0, 4T) are query rows (token-major, head-minor), rows
+// [4T, 4T + blocks) are the batch's completed blocks starting at block p0 / 4.
+template<bool Staged = false>
+__device__ __forceinline__ void prepare_row(int row, const hip_bfloat16* __restrict__ idx,
+                                            std::int32_t p0, std::int32_t tokens,
+                                            const float* __restrict__ q_norm,
+                                            const float* __restrict__ k_norm,
+                                            const hip_bfloat16* __restrict__ ring,
+                                            hip_bfloat16* __restrict__ block_keys,
+                                            hip_bfloat16* __restrict__ q_idx, int lane) {
+    const int query_rows = tokens * kIdxHeads;
+    if (row < query_rows) {
+        const int token = row / kIdxHeads;
+        const int head  = row - token * kIdxHeads;
+        const hip_bfloat16* src =
+            idx + static_cast<std::int64_t>(token) * kIdxLd + head * kIdxDim;
+        float x[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) x[s] = bf16_to_float(src[lane + 32 * s]);
+        hip_bfloat16 out[4];
+        idx_norm_rope_row(x, q_norm, p0 + token, lane, out);
+        hip_bfloat16* dst = q_idx + static_cast<std::int64_t>(row) * kIdxDim;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) dst[lane + 32 * s] = out[s];
+        return;
+    }
+    const int block     = p0 / kIdxBlock + (row - query_rows);
+    const int block_end = (p0 + tokens) / kIdxBlock;
+    if (block >= block_end) return;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < kIdxBlock; ++j) {
+        const int position = block * kIdxBlock + j;
+        const hip_bfloat16* raw =
+            position >= p0
+                ? idx + static_cast<std::int64_t>(position - p0) * kIdxLd + kIdxHeads * kIdxDim
+                : ring + (position % kIdxRing) * kIdxDim;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            sum[s] = __fadd_rn(sum[s], bf16_to_float(raw[lane + 32 * s]));
+        }
+    }
+    // mean in FP32, rounded to BF16 (HF: key_groups.float().mean(1).to(bf16)).
+    float x[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) x[s] = bf16_to_float(float_to_bf16(sum[s] * 0.25f));
+    hip_bfloat16 out[4];
+    idx_norm_rope_row(x, k_norm, block * kIdxBlock, lane, out);
+    hip_bfloat16* dst = block_keys + (Staged ? 0 : static_cast<std::int64_t>(block) * kIdxDim);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) dst[lane + 32 * s] = out[s];
+}
+
+// Ring update: slot p % 16 <- raw key of p for the batch's last min(T, 16) positions.
+// 16 threads copy one 256-byte row.
+__device__ __forceinline__ void ring_update(const hip_bfloat16* __restrict__ idx, std::int32_t p0,
+                                            std::int32_t tokens, hip_bfloat16* __restrict__ ring,
+                                            int thread, int threads) {
+    const int first = max(0, tokens - kIdxRing);
+    const int units = (tokens - first) * 16;
+    for (int u = thread; u < units; u += threads) {
+        const int token = first + u / 16;
+        const int chunk = u % 16;
+        int4 value;
+        __builtin_memcpy(&value,
+                         idx + static_cast<std::int64_t>(token) * kIdxLd + kIdxHeads * kIdxDim +
+                             chunk * 8,
+                         sizeof(value));
+        __builtin_memcpy(ring + ((p0 + token) % kIdxRing) * kIdxDim + chunk * 8, &value,
+                         sizeof(value));
     }
 }
 

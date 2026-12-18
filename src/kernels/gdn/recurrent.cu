@@ -289,12 +289,13 @@ void gdn_fold_tree4(const GdnStatePool& pool, std::int32_t source_slot,
                  : dim3(gdn::kValueHeadCount, 1, gdn_dims::kLayers * gdn::kStateTiles);
     gdn_fold_tree4_kernel<<<grid, kBlock, 0, stream>>>(
         p, source_slot, destination_slot, width, commit_count_dev, branch_mode_dev, 0,
-        gdn_dims::kLayers, gdn::mixer_enabled());
+        gdn_dims::kLayers, gdn::mixer_enabled() || gdn::d18_gdn_fold_enabled());
     QWR_HIP_CHECK(hipGetLastError());
 }
 
 void gdn_fold_tree4(float* state, const GdnRecords& records, const std::int32_t* commit_count_dev,
-                    const std::int32_t* branch_mode_dev, hipStream_t stream, std::int32_t width) {
+                    const std::int32_t* branch_mode_dev, hipStream_t stream, std::int32_t width,
+                    std::int32_t ctas) {
     // The conv-history pool directly follows the recurrent image of the single-slot pool layout
     // (gdn_state_pool_bind: recurrent region first, then conv, both 256-byte aligned), so one
     // pointer is enough for the whole in-place fold of the engine's only slot.
@@ -305,7 +306,8 @@ void gdn_fold_tree4(float* state, const GdnRecords& records, const std::int32_t*
     hip_bfloat16* const conv = reinterpret_cast<hip_bfloat16*>(
         state + static_cast<std::size_t>(gdn_dims::kLayers) * gdn_dims::kRecurrentLayerElems);
     const GdnStatePool pool{state, conv, 1};
-    gdn_fold_tree4(pool, 0, 0, records, commit_count_dev, branch_mode_dev, width, stream, 0);
+    gdn_fold_tree4(pool, 0, 0, records, commit_count_dev, branch_mode_dev, width, stream,
+                   gdn::d18_gdn_fold_enabled() ? ctas : 0);
 }
 
 }  // namespace qwr::kernels

@@ -1025,6 +1025,143 @@ __launch_bounds__(128) __global__ void gemm_f16_ws_kernel(
     }
 }
 
+// QWR_F16_WS_OPT=1 (default ON; =0 restores the 128-thread single-buffer kernel above):
+// prefetched K=64 panel F16 prefill GEMM for the GR low-rank pair. Three exact changes:
+//   * RowWarps=8 on the wide up projection (n > 512): one CTA owns 128 output rows instead of
+//     64, so each activation panel is staged once and reused across 128 rows (halving the
+//     activation loads and BF16->F16 conversions); 256 threads keep the same output work per
+//     warp and 27 KiB LDS still fits two CTAs per CU.
+//   * TokGroups=2 on the skinny down projection (n <= 512, 64 CTAs at T=512 and only 16 at
+//     T=97): each CTA doubles to 8 waves, the second group of four warps owning the other
+//     16-token tile, so the two token tiles run concurrently instead of serially in every warp
+//     while the shared weight panel is still staged once per CTA.
+//   * Every panel is loaded into registers one K=64 step ahead of the WMMA that consumes the
+//     current panel, hiding the global load latency across the 128-iteration down K loop (and
+//     the four-panel up loop). The BF16->F16 rounding and store stay after the barrier, and the
+//     accumulation order per output element is unchanged, so the result is bit-identical.
+template <int RowWarps, int TokGroups, int TokTiles>
+__launch_bounds__(RowWarps * TokGroups * 32) __global__ void gemm_f16_ws_opt_kernel(
+    const __half* __restrict__ w, const hip_bfloat16* __restrict__ x, std::int32_t k,
+    std::int32_t n, std::int32_t tokens, float* __restrict__ out, std::int32_t out_ld) {
+    constexpr int kThreads = RowWarps * TokGroups * 32;
+    constexpr int kRows    = RowWarps * 16;
+    constexpr int kTokRows = TokGroups * TokTiles * 16;
+    constexpr int kStride  = kPrefillKStep + 8;
+    constexpr int kChunks  = kPrefillKStep / 8;
+    constexpr int kWLoads  = (kRows * kChunks) / kThreads;
+    constexpr int kXLoads  = (kTokRows * kChunks) / kThreads;
+    static_assert((kRows * kChunks) % kThreads == 0);
+    static_assert((kTokRows * kChunks) % kThreads == 0);
+    __shared__ __align__(16) __half sW[kRows][kStride];
+    __shared__ __align__(16) __half sX[kTokRows][kStride];
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int lane     = tid & 31;
+    const int warp     = tid >> 5;
+    const int row_warp = warp % RowWarps;
+    const int tok_grp  = warp / RowWarps;
+    const int blk_row0 = static_cast<int>(blockIdx.x) * kRows;
+    const int tok0     = static_cast<int>(blockIdx.y) * kTokRows;
+    const int ld       = out_ld > 0 ? out_ld : n;
+
+    wmma::FragmentC acc[TokTiles];
+#pragma unroll
+    for (int nt = 0; nt < TokTiles; ++nt) acc[nt] = wmma::FragmentC{};
+
+    uint4 wbuf[kWLoads];
+    uint4 xbuf[kXLoads];
+
+    auto issue_panel = [&](int k0) {
+#pragma unroll
+        for (int it = 0; it < kWLoads; ++it) {
+            const int idx = tid + it * kThreads;
+            const int r   = idx / kChunks;
+            const int c   = (idx % kChunks) * 8;
+            const int wr  = blk_row0 + r;
+            wbuf[it]      = make_uint4(0, 0, 0, 0);
+            if (wr < n) {
+                wbuf[it] = *reinterpret_cast<const uint4*>(
+                    w + static_cast<std::int64_t>(wr) * k + k0 + c);
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < kXLoads; ++it) {
+            const int idx = tid + it * kThreads;
+            const int r   = idx / kChunks;
+            const int c   = (idx % kChunks) * 8;
+            const int tr  = tok0 + r;
+            xbuf[it]      = make_uint4(0, 0, 0, 0);
+            if (tr < tokens) {
+                xbuf[it] = *reinterpret_cast<const uint4*>(
+                    x + static_cast<std::int64_t>(tr) * k + k0 + c);
+            }
+        }
+    };
+    auto store_panel = [&]() {
+#pragma unroll
+        for (int it = 0; it < kWLoads; ++it) {
+            const int idx = tid + it * kThreads;
+            const int r   = idx / kChunks;
+            const int c   = (idx % kChunks) * 8;
+            *reinterpret_cast<uint4*>(&sW[r][c]) = wbuf[it];
+        }
+#pragma unroll
+        for (int it = 0; it < kXLoads; ++it) {
+            const int idx = tid + it * kThreads;
+            const int r   = idx / kChunks;
+            const int c   = (idx % kChunks) * 8;
+            const std::uint32_t ww[4] = {xbuf[it].x, xbuf[it].y, xbuf[it].z, xbuf[it].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = bf16x2_bits_to_float2(ww[j]);
+                *reinterpret_cast<__half2*>(&sX[r][c + 2 * j]) =
+                    __floats2half2_rn(f.x, f.y);
+            }
+        }
+    };
+
+    issue_panel(0);
+    store_panel();
+    __syncthreads();
+
+    for (int k0 = 0; k0 < k; k0 += kPrefillKStep) {
+        const bool has_next = (k0 + kPrefillKStep) < k;
+        if (has_next) issue_panel(k0 + kPrefillKStep);
+#pragma unroll
+        for (int kk = 0; kk < kPrefillKStep; kk += 16) {
+            wmma::FragmentAB<_Float16> fa;
+            wmma::load_ldmatrix(fa, reinterpret_cast<const _Float16*>(&sW[row_warp * 16][kk]),
+                                kStride);
+#pragma unroll
+            for (int nt = 0; nt < TokTiles; ++nt) {
+                wmma::FragmentAB<_Float16> fb;
+                const int xr = (tok_grp * TokTiles + nt) * 16;
+                wmma::load_ldmatrix(fb, reinterpret_cast<const _Float16*>(&sX[xr][kk]), kStride);
+                wmma::mma_f32(acc[nt], fa, fb);
+            }
+        }
+        if (!has_next) break;
+        __syncthreads();
+        store_panel();
+        __syncthreads();
+    }
+
+    const int row_base = blk_row0 + row_warp * 16;
+    const int tok_base = tok0 + tok_grp * TokTiles * 16;
+#pragma unroll
+    for (int nt = 0; nt < TokTiles; ++nt) {
+        const int tok_tile = tok_base + nt * 16;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const int row = row_base + wmma::c_col(l, lane);
+            const int tok = tok_tile + wmma::c_row(lane);
+            if (row < n && tok < tokens) {
+                out[static_cast<std::int64_t>(tok) * ld + row] = acc[nt].x[l];
+            }
+        }
+    }
+}
+
 // QWR_C14_FLOAT_WMMA=1 (default OFF): coalesced uint4 + shared-sB WMMA for BF16/F32 prefill
 // projections (40x router = 15.14 ms, 30x GDN ab = 7.72 ms). Loads weights cooperatively with
 // 16-byte coalesced vectors, stages the activation tile once per CTA instead of 4x per warp, and
@@ -1416,6 +1553,24 @@ void launch_float(const hip_bfloat16* x, std::int32_t tokens, const QWeight& w,
             (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0) {
             const auto* wp = static_cast<const __half*>(w.data);
+            static const bool ws_opt = [] {
+                const char* v = std::getenv("QWR_F16_WS_OPT");
+                return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+            }();
+            if (ws_opt) {
+                if (w.n <= 512) {
+                    const dim3 grid(static_cast<unsigned>((w.n + 63) / 64),
+                                    static_cast<unsigned>((tokens + 31) / 32));
+                    gemm_f16_ws_opt_kernel<4, 2, 1><<<grid, 256, 0, stream>>>(
+                        wp, x, w.k, w.n, tokens, static_cast<float*>(ep.out), ep.out_ld);
+                } else {
+                    const dim3 grid(static_cast<unsigned>((w.n + 127) / 128),
+                                    static_cast<unsigned>((tokens + 63) / 64));
+                    gemm_f16_ws_opt_kernel<8, 1, 4><<<grid, 256, 0, stream>>>(
+                        wp, x, w.k, w.n, tokens, static_cast<float*>(ep.out), ep.out_ld);
+                }
+                return;
+            }
             if (w.n <= 512) {
                 const dim3 grid(static_cast<unsigned>((w.n + 63) / 64),
                                 static_cast<unsigned>((tokens + 31) / 32));

@@ -15,25 +15,46 @@ Reference machine: CachyOS Linux (`6.18.67-1-cachyos-lts`), AMD Radeon RX 7800 X
 (`gfx1101`, 60 CUs), ROCm 7.17 / AMD clang 24, Ninja Release build.
 
 Model: `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-16GB` (EXL3 v2: `mul1` CB=2 dense weights, 2.5 bpw
-half-rate experts, f16 GR/PLE, 6-bit `lm_head`). The MTP chat row uses the optimized exact stack
-in `tools/linux_env.sh`; the plain bench and prefill rows use the default `QWR_EXL3_V2=1` path. The 138.77 t/s chat row uses the retained exact decode stack (v2f direct trellis loads, C26 shared-verify fusion, folded down rotation, fused GDN/QSA dense GEMV+out_had, tree16 draft selector, SUP_FORK, overlapped GR inject + inject-free fused final mixer, and T=4 router/shared-gate fusion into the GR kernel), verified with byte-identical outputs, 303/687 acceptance and 23/23 ctest.
+half-rate experts, f16 GR/PLE, 6-bit `lm_head`). Chat numbers use the optimized exact stack in
+`tools/linux_env.sh`; the plain bench and prefill rows use the v2 baseline path (`QWR_EXL3_V2=1`).
 
 | path | measured |
-|---|---:|
-| Temperature-1.0 multilingual chat, exact MTP tree4 (32K ctx, 5 English/Polish chats, 5 runs) | **138.77 t/s median** (σ 0.43, range 138.10–139.33), **44.1%** acceptance (303/687) |
-| Plain greedy decode benchmark (`-p 512 -n 16 --ctx 8192`) | **74.2 t/s**, 14.38 ms/round; exact tokens `62 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16` |
-| Prefill, 512-token chunk | **2,135.5 t/s** |
-| Prefill, 64K context (`-p 65536 --ctx 69632`) | **1,667.5 t/s** |
-| Prefill, 256K context (`-p 262144 --ctx 266240`) | **1,195.2 t/s** |
+|---|---|
+| **Temperature-1.0 multilingual chat, exact MTP tree4 (32K ctx, 5 English/Polish chats, 5 runs)** | **145.75 tok/s median** (σ 0.66, range 144.47–146.25), **144.40 tok/s strict decode**, **44.1%** acceptance (303/687, 541 tokens over 233 rounds) |
+| Fresh exact control, same host/config | 139.21 tok/s median (σ 0.27), 137.92 strict decode (**+4.70%** for optimized stack) |
+| Plain decode benchmark (`-p 512 -n 32 --ctx 32768`, no speculation) | **73.33 tok/s** median (σ 0.22, 585 rounds, 1.009 tok/round) |
+| Prefill, 512-token chunks | **2,135.5 tok/s** (512) / **1,092.7** (8K) / **1,667.5** (64K) / **1,195.2** (256K) |
 
-The existing five-chat median throughput counts all generated tokens, whereas the new `median_decode_tok_s` excludes each response's first token to match the server's post-first-token throughput.
+The final five-chat benchmark is byte-exact against the control: **25/25 responses, token counts
+(541), seeds/finish reasons and speculative counters (303/687 accepted/offered)** are identical
+across all five runs. `ctest` passes **23/23**.
 
 Benchmarks were serialized on one GPU. Throughput depends on context length, sampling, prompt
-predictability and driver state; the visible benchmark output is the authority for a given run.
-Long-context prefill still has headroom in the QSA indexer/attention path. Greedy reference output
-for the plain benchmark is `62` followed by fifteen `16` tokens. The T=4 verifier uses fp32 WMMA
-accumulation (same precision class as the scalar v2f path, rel-RMS tolerance `1e-3`; set
-`QWR_MOE_V2F_VERIFY=0` for the scalar A/B path).
+predictability, checkpoint format and thermals; the visible benchmark output is the authority for
+a given run. Long-context prefill still has headroom in the QSA indexer/attention path.
+
+## Optimized stack
+
+`tools/linux_env.sh` enables the verified exact RDNA3 stack (unset `QWR_*` variables to return to
+the legacy bit-exact path; `QWR_EXL3_V2=1` is still required for the v2 checkpoint):
+
+- **Dense EXL3 CB=2 fast reader** with fallback (`QWR_EXL3_DENSE_FAST=0`).
+- **D18 kernels:** tree-parallel GDN verify + 1-warp norm + capped contiguous fold
+  (`QWR_D18_GDN=1`), split T=4 routed-MoE up-verify gate/up warps (`QWR_D18_MOE=1`), paired GR
+  dense-f16 down rows + lane-parallel epilogues (`QWR_D18_GR=1`), and dense/alias QSA path
+  (`QWR_D18_QSA`, enabled by default in `src/core/d18_stack.h`; `QWR_D18_QSA=0`/`QWR_D18_STACK=0`
+  restores the legacy path).
+- **Exact T=4 routing and residency:** parallel top-8 routing (`QWR_VA_TOPK_FAST=1`) and in-place
+  MTP proposal publish + mapped output copy + PLE overlap (`QWR_VA_RESIDENT=1`).
+- **Prefill:** GR F16 WMMA weight-stationary prefetch and widened CTAs.
+- **Retained fusions:** shared-expert gate/up/SwiGLU/down, QSA `k||v` and GDN `qkv||z` pair
+  projections, shared+routed verify fusion, strip/rotation embed-dedup and exact MTP drafting
+  flags documented in `tools/linux_env.sh`.
+
+Every optimization preserves model weights, sampling/tree/temperature/vocabulary semantics, and
+exact output/counter parity, and retains an opt-out fallback. The T=4 verifier uses fp32 WMMA
+accumulation (same precision class as the scalar v2f path, rel-RMS tolerance `1e-3`;
+`QWR_MOE_V2F_VERIFY=0` selects the scalar A/B path).
 
 ## Requirements
 
@@ -41,8 +62,7 @@ accumulation (same precision class as the scalar v2f path, rel-RMS tolerance `1e
   (RX 7800 XT / RX 7700 XT class).
 - ROCm 7.x with HIP, `amdclang++` and the HIP CMake config. The reference system uses
   `/opt/rocm` (ROCm 7.17); set `ROCM_PATH` if installed elsewhere.
-- CMake 3.28+, Ninja, and Python 3.10+ only for helper scripts (all stdlib except the optional
-  Hugging Face downloader).
+- CMake 3.28+, Ninja, and Python 3.10+ only for helper scripts (all stdlib).
 - Approximately 12.4 GiB VRAM for weights plus KV/state, ~10 GiB host RAM for the mmap'd PLE
   Engram table, and ~24 GiB disk for the EXL3 v2 16 GB checkpoint.
 
@@ -90,7 +110,7 @@ The engine also accepts older GGUF weight paths (`--gguf`), the IQ4_NL PLE shard
 source tools/linux_env.sh
 ./build-dev/apps/qwengine-linux-serve \
   --exl3 models/Qwen4-35B-A3B-EXL3-v2-16GB \
-  --host 127.0.0.1 --port 8092 --ctx 32768 --prefill-chunk 512 --spec mtp
+  --host 127.0.0.1 --port 8092 --ctx 32768 --prefill-chunk 512 --spec mtp --log-level warning
 ```
 
 The server exposes `/health`, `/v1/models`, and `/v1/chat/completions` (streaming and
@@ -98,31 +118,26 @@ non-streaming, OpenAI tool calling). It binds loopback by default; pass `--host`
 explicitly to expose it elsewhere.
 
 `QWR_EXL3_V2=1` is required to load the EXL3 v2 (`mul1`) checkpoint. `tools/linux_env.sh` is the
-optimized exact stack used for the results above: fused shared-expert and router kernels, fused
-GDN norm+rotation, and MTP tree4 with exact sampled verification and proposal-only temperature
-sharpening (`QWR_MTP_DRAFT_TEMP=0.70`, which changes only the draft distribution `q`, never the
-temperature-1.0 target distribution `p`). Unset the variables (keeping `QWR_EXL3_V2=1`) to return
-to the default bit-exact path.
-
-For exact tree4 verification, `QWR_MTP_TREE4=1` requires `QWR_MTP=1` and
-`QWR_W12_MB_ATTN_GDN_T8=1`; the server's `--spec mtp` selects the MTP source. Planned sampling
-policy controls are handled by the engine; `QWR_SPEC_SAMPLED` is kept in the stack for
-compatibility with DFlash sampling paths.
+optimized exact stack used for the results above. For exact tree4 verification, `QWR_MTP_TREE4=1`
+requires `QWR_MTP=1` and `QWR_W12_MB_ATTN_GDN_T8=1`; the server's `--spec mtp` selects the MTP
+source. Planned sampling policy controls are handled by the engine; `QWR_SPEC_SAMPLED` is kept in
+the stack for compatibility with DFlash sampling paths.
 
 ## Benchmark
 
 ```bash
 source tools/linux_env.sh
 
-# Plain greedy decode + prefill throughput
+# Plain decode + prefill throughput
 ./build-dev/apps/qwengine-linux-bench \
   --exl3 models/Qwen4-35B-A3B-EXL3-v2-16GB \
-  -p 512 -n 16 --ctx 8192 --print
+  -p 512 -n 32 --ctx 32768 --print
 
 # Fixed multilingual temp-1.0 chat suite (5 chats, warmup + repeated runs)
 python3 tools/chat_bench.py \
   --exl3 models/Qwen4-35B-A3B-EXL3-v2-16GB \
-  --runs 5 --warmup 1 --out /tmp/qwengine-chat.json -- \
+  --serve ./build-dev/apps/qwengine-linux-serve \
+  --runs 5 --warmup 1 --include-text --out /tmp/qwengine-chat.json -- \
   --ctx 32768 --prefill-chunk 512 --spec mtp --log-level warning
 ```
 

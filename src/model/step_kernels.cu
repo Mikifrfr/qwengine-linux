@@ -166,7 +166,8 @@ __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, fl
 __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                                       hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                                       const StepOutDev* out, float* x_ar, int32_t tree4,
-                                      const StepScratch* scratch, int32_t tree_base) {
+                                      const StepScratch* scratch, int32_t tree_base,
+                                      int32_t copy_q_idx) {
     kernels::pdl_wait();
     kernels::pdl_trigger();
     constexpr int kXVecs    = dims::kStreamHidden / 4;
@@ -200,8 +201,10 @@ __global__ void select_mtp_qsa_kernel(hip_bfloat16* q, hip_bfloat16* gate, int32
     }
     off -= kGateVecs;
     if (off < kIdxVecs) {
-        auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(q_idx));
-        v[off]  = v[std::size_t(A) * kIdxVecs + off];
+        if (copy_q_idx != 0) {
+            auto* v = reinterpret_cast<uint4*>(kernels::pdl_coherent(q_idx));
+            v[off]  = v[std::size_t(A) * kIdxVecs + off];
+        }
         return;
     }
     if (off == kIdxVecs) {
@@ -1522,7 +1525,7 @@ void step_select_hidden(const float* src, const StepOutDev* out, float* dst, hip
 void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
                          hip_bfloat16* q_idx, float* inj, const float* x_mtp,
                          const StepOutDev* out, float* x_ar, hipStream_t s, bool tree4,
-                         const StepScratch* scratch, std::int32_t tree_base) {
+                         const StepScratch* scratch, std::int32_t tree_base, bool copy_q_idx) {
     // The gate is the q-projection output: ws.q_stage (row stride 8192) on the EXL3 path, or the
     // first 8192 columns of the packed ws.qkv (row stride 9216) on the GGUF path. Only those two
     // staging layouts exist, so reject a mismatched stride instead of reading the wrong row.
@@ -1531,7 +1534,8 @@ void step_select_mtp_qsa(hip_bfloat16* q, hip_bfloat16* gate, int32_t gate_ld,
             "step_select_mtp_qsa: gate row stride must be q_stage 8192 or packed qkv 9216");
     }
     select_mtp_qsa_kernel<<<15, 256, 0, s>>>(q, gate, gate_ld, q_idx, inj, x_mtp, out, x_ar,
-                                             tree4 ? 1 : 0, scratch, tree_base);
+                                             tree4 ? 1 : 0, scratch, tree_base,
+                                             copy_q_idx ? 1 : 0);
     QWR_HIP_CHECK(hipGetLastError());
 }
 void step_ar_advance(const float* src, float* dst, StepOutDev* out, StepScratch* scratch,
