@@ -972,6 +972,24 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         for (auto& e : ev) (void)hipEventCreate(&e);
     }
     auto mark = [&](int i) { if (prof) (void)hipEventRecord(ev[i], s); };
+    auto report = [&]() {
+        if (prof && (io.pass == Pass::Decode || io.pass == Pass::Verify)) {
+            (void)hipStreamSynchronize(s);
+            float t[9];
+            for (int i = 0; i < 9; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+            std::printf("[qsa.dec] T=%d q=%.3f k=%.3f v=%.3f idx=%.3f rope=%.3f prep=%.3f topk=%.3f "
+                        "attn=%.3f out=%.3f ms\n",
+                        T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
+        }
+        if (prof && io.pass == Pass::Prefill) {
+            (void)hipStreamSynchronize(s);
+            float t[8];
+            for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+            std::printf("[qsa] T=%d q=%.2f k=%.2f v=%.2f idx=%.2f rope=%.2f prep=%.2f topk=%.2f "
+                        "attn=%.2f ms\n",
+                        T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+        }
+    };
     mark(0);
     exl3_linear(w.q, ws.mix_bf16, T, k::linear_store_bf16(ws.q_stage), s);
     mark(1);
@@ -1040,6 +1058,7 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
             k::qsa_kv_append(st.kv, ws.k, ws.attn, dims::kQsaKvHeads * dims::kQsaHeadDim,
                              io.positions, T, s, true);
         }
+        mark(5);
         const std::int32_t chain_rows = (T == 6) ? 4 : 3;
         const bool stage = T == 4 && k::indexer_tree4_enabled();
         if (stage) {
@@ -1053,9 +1072,11 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
                 if (T == 6) step_tree4_mirror_idx_row(ws.q_idx, 1, 5, s);
             }
         }
+        mark(6);
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
                               ws.score_ws_bytes, ws.selected, ws.counts, s, stage ? st.ring : nullptr,
                               w20_qsa6, w20_ctx);
+        mark(7);
         k::qsa_attention(st.kv, ws.q, ws.q_stage, io.positions, ws.selected, ws.counts, T,
                          ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, dims::kQsaQProjRows, true);
         mark(8);
@@ -1066,9 +1087,7 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
             exl3_linear(w.o, ws.attn, T, k::linear_gr_write(X, ws.inj), s);
         }
         mark(9);
-        if (prof && io.pass == Pass::Prefill) {
-            (void)hipStreamSynchronize(s);
-        }
+        report();
         return;
     }
     k::qsa_qk_norm_rope_kv_append_split(
@@ -1091,22 +1110,7 @@ void Forward::exl3_qsa(const Exl3QsaWeights& w, std::int32_t cache, float* X, co
         exl3_linear(w.o, ws.attn, T, k::linear_gr_write(X, ws.inj), s);
     }
     mark(9);
-    if (prof && (io.pass == Pass::Decode || io.pass == Pass::Verify)) {
-        (void)hipStreamSynchronize(s);
-        float t[9];
-        for (int i = 0; i < 9; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
-        std::printf("[qsa.dec] T=%d q=%.3f k=%.3f v=%.3f idx=%.3f rope=%.3f prep=%.3f topk=%.3f "
-                    "attn=%.3f out=%.3f ms\n",
-                    T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
-    }
-    if (prof && io.pass == Pass::Prefill) {
-        (void)hipStreamSynchronize(s);
-        float t[8];
-        for (int i = 0; i < 8; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
-        std::printf("[qsa] T=%d q=%.2f k=%.2f v=%.2f idx=%.2f rope=%.2f prep=%.2f topk=%.2f "
-                    "attn=%.2f ms\n",
-                    T, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
-    }
+    report();
 }
 
 void Forward::exl3_moe(const Exl3MoeWeights& w, float* X, const StepIo& io, hipStream_t s,

@@ -8207,7 +8207,11 @@ void up_impl(const Bf16* x, std::int32_t M, const Exl3Experts& ex, const Exl3Moe
         const std::int32_t nslots = M * kTopK;
         const dim3 rot_grid(static_cast<unsigned>(kHid / 128),
                             static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
-        if (sup12_rot_dedup_enabled()) {
+        const bool rot_dedup = sup12_rot_dedup_enabled();
+        if (rot_dedup) {
+            // dedup is folded into rot_up: record the stage boundary before the fused launch so
+            // the rot timing covers it and dedup reports 0.
+            if (vprof) (void)hipEventRecord(ev[1], stream);
             rot_up_dedup_kernel<<<rot_grid, kThreads, 0, stream>>>(
                 x, ex, ws.idx, ws.xr, nslots, ws.uniq, ws.uniq_mask, ws.uniq_n);
         } else {
@@ -8242,7 +8246,11 @@ void up_impl(const Bf16* x, std::int32_t M, const Exl3Experts& ex, const Exl3Moe
             (void)hipEventRecord(ev[3], stream);
             (void)hipStreamSynchronize(stream);
             float t[3];
-            for (int i = 0; i < 3; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+            if (rot_dedup)
+                t[0] = 0.0f;
+            else
+                (void)hipEventElapsedTime(&t[0], ev[0], ev[1]);
+            for (int i = 1; i < 3; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
             int uniq = 0;
             (void)hipMemcpy(&uniq, ws.uniq_n, 4, hipMemcpyDeviceToHost);
             int hist[5] = {0, 0, 0, 0, 0};
@@ -8301,10 +8309,10 @@ void down_impl(std::int32_t M, const Exl3Experts& ex, float* y_shared, const flo
                 hipSuccess)
                 std::printf("[v2f.dn.occ] blocks/CU=%d\n", occ);
         }
-        if (vprof) (void)hipEventRecord(ev[0], stream);
         const std::int32_t nslots = M * kTopK;
         const bool use_dn_fold = g_v2f_rot_dn_ran && M == 4 && ws.xr_dn != nullptr;
         g_v2f_rot_dn_ran = false;
+        if (vprof && !use_dn_fold) (void)hipEventRecord(ev[0], stream);
         if (!use_dn_fold) {
             const dim3 rd_grid(static_cast<unsigned>(kInt / 128),
                                static_cast<unsigned>((nslots + kWarps - 1) / kWarps));
@@ -8351,7 +8359,11 @@ void down_impl(std::int32_t M, const Exl3Experts& ex, float* y_shared, const flo
             (void)hipEventRecord(ev[3], stream);
             (void)hipStreamSynchronize(stream);
             float t[3];
-            for (int i = 0; i < 3; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
+            if (use_dn_fold)
+                t[0] = 0.0f;
+            else
+                (void)hipEventElapsedTime(&t[0], ev[0], ev[1]);
+            for (int i = 1; i < 3; ++i) (void)hipEventElapsedTime(&t[i], ev[i], ev[i + 1]);
             std::printf("[v2f.dn] M=%d rot=%.4f verify=%.4f combine=%.4f ms\n", M, t[0], t[1], t[2]);
         }
         return;
